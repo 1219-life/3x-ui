@@ -17,18 +17,11 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout fork
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Merge upstream main
+      - name: Sync fork with upstream main
         env:
-          UPSTREAM_REPOSITORY: MHSanaei/3x-ui
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
-          git fetch --no-tags upstream main
-          git merge --no-edit upstream/main
-          git push origin HEAD:main
+          gh api \
+            --method POST \
+            "repos/${GITHUB_REPOSITORY}/merge-upstream" \
+            --field branch=main
