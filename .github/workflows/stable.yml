@@ -28,6 +28,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Exercise stable sync against local test repositories
+        run: bash .github/scripts/test-sync-stable.sh
       - name: Check upstream stable release and synchronize source
         id: sync
         env:
