@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { NativeSelect } from '@/components/form/NativeSelect';
+import { useEffect, useRef, useState, useId } from 'react';
+import type { KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import { QuestionCircleOutlined } from '@ant-design/icons';
+
 import dayjs from 'dayjs';
 import {
   Alert,
+  ConfigProvider,
   Form,
   Input,
   InputNumber,
@@ -12,16 +15,23 @@ import {
   Select,
   Switch,
   Tabs,
-  Tooltip,
   message,
 } from 'antd';
 import { Controller, FormProvider, useForm, useWatch } from 'react-hook-form';
 
-import { HttpUtil, NumberFormatter, RandomUtil, SizeFormatter, Wireguard } from '@/utils';
-import type { RealityScanResult } from '@/generated/types';
+import {
+  deriveWireguardPublicKey,
+  HttpUtil,
+  NumberFormatter,
+  RandomUtil,
+  SizeFormatter,
+  Wireguard,
+} from '@/utils';
+import type { RealityScanResult, RealityWatchEntry } from '@/generated/types';
 import {
   rawInboundToFormValues,
   formValuesToWirePayload,
+  withoutClients,
 } from '@/lib/xray/inbound-form-adapter';
 import { createDefaultInboundSettings } from '@/lib/xray/inbound-defaults';
 import { composeInboundTag, isAutoInboundTag, type InboundTagInput } from '@/lib/xray/inbound-tag';
@@ -33,15 +43,21 @@ import {
   isSS2022,
 } from '@/lib/xray/protocol-capabilities';
 import {
+  InboundDbFieldsSchema,
   InboundFormBaseSchema,
   InboundFormSchema,
   type InboundFormValues,
 } from '@/schemas/forms/inbound-form';
 import { FormField, rhfZodValidate } from '@/components/form/rhf';
-import { Protocols } from '@/schemas/primitives';
+import { Protocols, TRAFFIC_RESETS } from '@/schemas/primitives';
 import { SockoptStreamSettingsSchema } from '@/schemas/protocols/stream/sockopt';
 import { HysteriaStreamSettingsSchema } from '@/schemas/protocols/stream/hysteria';
-import { createHysteriaTlsSettingsWithDefaultCert } from '@/lib/xray/inbound-tls-defaults';
+import {
+  createHysteriaTlsSettingsWithDefaultCert,
+  createMasqueTlsSettingsWithDefaultCert,
+} from '@/lib/xray/inbound-tls-defaults';
+import { MASQUE_DEFAULT_PATH } from '@/schemas/protocols/stream/masque';
+import { NODE_ELIGIBLE_PROTOCOLS } from '@/lib/xray/node-protocols';
 import { VLESS_AUTH_LABEL_KEYS, vlessEncryptionAuthKind } from '@/lib/xray/vless-encryption';
 import { SniffingSchema } from '@/schemas/primitives/sniffing';
 import { TcpStreamSettingsSchema } from '@/schemas/protocols/stream/tcp';
@@ -50,18 +66,25 @@ import { WsStreamSettingsSchema } from '@/schemas/protocols/stream/ws';
 import { GrpcStreamSettingsSchema } from '@/schemas/protocols/stream/grpc';
 import { HttpUpgradeStreamSettingsSchema } from '@/schemas/protocols/stream/httpupgrade';
 import { XHttpStreamSettingsSchema } from '@/schemas/protocols/stream/xhttp';
+import { XDriveStreamSettingsSchema } from '@/schemas/protocols/stream/xdrive';
 import { DateTimePicker } from '@/components/form';
 import { FinalMaskField } from '@/lib/xray/forms/fields';
+import XDriveForm from '@/lib/xray/forms/transport/XDriveForm';
 import './InboundFormModal.css';
 
 import { AdvancedAllEditor, AdvancedSliceEditor } from './advanced-editors';
+import InboundTagPreview from './InboundTagPreview';
 import { formatInboundIssue, formatInboundValidation } from './formatValidationError';
 import {
+  AmneziawgFields,
   HttpFields,
   HysteriaFields,
+  MasqueSettingsFields,
+  MasqueStreamFields,
   MixedFields,
   MtprotoFields,
   ShadowsocksFields,
+  TuicFields,
   TunFields,
   TunnelFields,
   VlessFields,
@@ -85,29 +108,32 @@ import SniffingTab from './SniffingTab';
 import type { DBInbound } from '@/models/dbinbound';
 import type { NodeRecord } from '@/api/queries/useNodesQuery';
 
-
-/* Render a field label with a hover tooltip icon instead of an `extra` help line below. */
-const labelWithHint = (label: string, hint: string) => (
-  <span>
-    {label}
-    <Tooltip title={hint}>
-      <QuestionCircleOutlined style={{ marginInlineStart: 4, color: 'rgba(128,128,128,0.65)' }} />
-    </Tooltip>
-  </span>
-);
-
 const PROTOCOL_OPTIONS = Object.values(Protocols).map((p) => ({ value: p, label: p }));
-const TRAFFIC_RESETS = ['never', 'hourly', 'daily', 'weekly', 'monthly'] as const;
 const SHARE_ADDR_STRATEGIES = ['node', 'listen', 'custom'] as const;
-const SHARE_ADDR_HOSTNAME_RE = /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
-const NODE_ELIGIBLE_PROTOCOLS = new Set<string>([
-  Protocols.VLESS,
-  Protocols.VMESS,
-  Protocols.TROJAN,
-  Protocols.SHADOWSOCKS,
-  Protocols.HYSTERIA,
-  Protocols.WIREGUARD,
-]);
+const SHARE_ADDR_HOSTNAME_RE =
+  /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+
+function inboundPopupContainer(trigger?: HTMLElement): HTMLElement {
+  return (
+    trigger?.closest<HTMLElement>('.ant-modal-body') ?? trigger?.parentElement ?? document.body
+  );
+}
+
+function loopInboundFocus(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.key !== 'Tab') return;
+  const first = event.currentTarget.querySelector<HTMLButtonElement>(
+    '.ant-modal-close:not(:disabled)',
+  );
+  const last = Array.from(
+    event.currentTarget.querySelectorAll<HTMLButtonElement>(
+      '.ant-modal-footer button:not(:disabled)',
+    ),
+  ).at(-1);
+  if (first && last && event.target === (event.shiftKey ? first : last)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  }
+}
 
 function isValidShareAddrInput(value: string): boolean {
   const v = value.trim();
@@ -131,6 +157,39 @@ function isValidShareAddrInput(value: string): boolean {
     }
   }
   return SHARE_ADDR_HOSTNAME_RE.test(v);
+}
+
+interface RhfValidationIssue {
+  path: PropertyKey[];
+  message: string;
+}
+
+function firstRhfValidationIssue(
+  value: unknown,
+  path: PropertyKey[] = [],
+): RhfValidationIssue | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  // `type` is what marks a react-hook-form leaf FieldError; anything else is a group.
+  if ('type' in record) {
+    return { path, message: typeof record.message === 'string' ? record.message : '' };
+  }
+  for (const key of Object.keys(record)) {
+    const issue = firstRhfValidationIssue(record[key], [...path, key]);
+    if (issue) return issue;
+  }
+  return null;
+}
+
+function tabForValidationPath(path: PropertyKey[]): string {
+  if (path[0] === 'settings') return 'protocol';
+  if (path[0] === 'sniffing') return 'sniffing';
+  if (path[0] === 'streamSettings') {
+    if (path[1] === 'security' || path[1] === 'realitySettings' || path[1] === 'tlsSettings')
+      return 'security';
+    return 'stream';
+  }
+  return 'basic';
 }
 
 interface InboundFormModalProps {
@@ -172,13 +231,22 @@ function buildAddModeValues(): InboundFormValues {
  */
 function newStreamSlice(n: string): Record<string, unknown> {
   switch (n) {
-    case 'tcp': return TcpStreamSettingsSchema.parse({ header: { type: 'none' } });
-    case 'kcp': return KcpStreamSettingsSchema.parse({});
-    case 'ws': return WsStreamSettingsSchema.parse({});
-    case 'grpc': return GrpcStreamSettingsSchema.parse({});
-    case 'httpupgrade': return HttpUpgradeStreamSettingsSchema.parse({});
-    case 'xhttp': return XHttpStreamSettingsSchema.parse({});
-    default: return {};
+    case 'tcp':
+      return TcpStreamSettingsSchema.parse({ header: { type: 'none' } });
+    case 'kcp':
+      return KcpStreamSettingsSchema.parse({});
+    case 'ws':
+      return WsStreamSettingsSchema.parse({});
+    case 'grpc':
+      return GrpcStreamSettingsSchema.parse({});
+    case 'httpupgrade':
+      return HttpUpgradeStreamSettingsSchema.parse({});
+    case 'xhttp':
+      return XHttpStreamSettingsSchema.parse({});
+    case 'xdrive':
+      return XDriveStreamSettingsSchema.parse({});
+    default:
+      return {};
   }
 }
 
@@ -193,16 +261,23 @@ export default function InboundFormModal({
   availableNodesFetched = true,
 }: InboundFormModalProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const [messageApi, messageContextHolder] = message.useMessage();
+  const [modal, modalContextHolder] = Modal.useModal();
   const methods = useForm<InboundFormValues>({ defaultValues: buildAddModeValues() });
   const setV = methods.setValue as unknown as (name: string, value: unknown) => void;
   const getV = methods.getValues as unknown as (name?: string) => unknown;
   const control = methods.control;
   const [saving, setSaving] = useState(false);
+  const savedInboundId = useRef<number | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState<RealityScanResult | null>(null);
+  const [formSession, setFormSession] = useState(0);
+  const [activeTab, setActiveTab] = useState('basic');
   const {
     fallbacks,
+    hasStoredFallbacks,
+    fallbacksLoaded,
     fallbackChildOptions,
     loadFallbacks,
     saveFallbacks,
@@ -215,13 +290,14 @@ export default function InboundFormModal({
 
   const selectableNodes = (availableNodes || []).filter((n) => n.enable);
   const protocol = (useWatch({ control, name: 'protocol' }) ?? '') as string;
-  const isNodeEligible = NODE_ELIGIBLE_PROTOCOLS.has(protocol);
+  const isNodeEligible = !!NODE_ELIGIBLE_PROTOCOLS[protocol];
   /*
    * The `node` share-address strategy only means something when the inbound can
    * actually live on a node — otherwise the node address it would resolve to is
    * always empty. Offer it only then; `listen`/`custom` work for local inbounds.
    */
   const nodeShareOptionAvailable = selectableNodes.length > 0 && isNodeEligible;
+  const vlessDecryption = useWatch({ control, name: 'settings.decryption' }) ?? '';
   const vlessEncryption = useWatch({ control, name: 'settings.encryption' }) ?? '';
   const ssMethod = useWatch({ control, name: 'settings.method' });
   const isSSWith2022 = isSS2022({
@@ -241,9 +317,11 @@ export default function InboundFormModal({
    * picker and the per-network sub-forms are hidden.
    */
   const hasSelectableTransport =
-    protocol !== Protocols.HYSTERIA
-    && protocol !== Protocols.WIREGUARD
-    && protocol !== Protocols.TUNNEL;
+    protocol !== Protocols.HYSTERIA &&
+    protocol !== Protocols.MASQUE &&
+    protocol !== Protocols.WIREGUARD &&
+    protocol !== Protocols.TUNNEL &&
+    protocol !== Protocols.TUIC;
 
   const wPort = useWatch({ control, name: 'port' });
   const wListen = (useWatch({ control, name: 'listen' }) ?? '') as string;
@@ -255,8 +333,10 @@ export default function InboundFormModal({
   const wTunnelNetwork = useWatch({ control, name: 'settings.allowedNetwork' });
   const wTotal = (useWatch({ control, name: 'total' }) as number | undefined) ?? 0;
   const wExpiry = (useWatch({ control, name: 'expiryTime' }) as number | undefined) ?? 0;
+  const trafficReset = useWatch({ control, name: 'trafficReset' }) ?? 'never';
   const autoTagRef = useRef(true);
   const lastWrittenTagRef = useRef('');
+  const realityWatchDraft = useRef<RealityWatchEntry | null>(null);
   const currentTagInput = (): InboundTagInput => ({
     port: typeof wPort === 'number' ? wPort : 0,
     nodeId: typeof wNodeId === 'number' ? wNodeId : null,
@@ -264,10 +344,13 @@ export default function InboundFormModal({
     streamSettings: { network },
     settings: { network: wSsNetwork, allowedNetwork: wTunnelNetwork, udp: mixedUdpOn },
   });
+  const hasVlessDecryption =
+    protocol === Protocols.VLESS && vlessDecryption !== '' && vlessDecryption !== 'none';
   const isFallbackHost =
-    (protocol === Protocols.VLESS || protocol === Protocols.TROJAN)
-    && network === 'tcp'
-    && (security === 'tls' || security === 'reality');
+    !hasVlessDecryption &&
+    (protocol === Protocols.VLESS || protocol === Protocols.TROJAN) &&
+    network === 'tcp' &&
+    (security === 'tls' || security === 'reality');
 
   const {
     genRealityKeypair,
@@ -286,8 +369,17 @@ export default function InboundFormModal({
     setCertFromPanel,
     clearCertFiles,
     onSecurityChange,
-  } = useSecurityActions({ methods, setSaving, messageApi, nodeId: typeof wNodeId === 'number' ? wNodeId : null, setScanResult, setScanning });
-
+  } = useSecurityActions({
+    methods,
+    setSaving,
+    messageApi,
+    modal,
+    nodeId: typeof wNodeId === 'number' ? wNodeId : null,
+    setScanResult,
+    setScanning,
+    open,
+    sessionKey: formSession,
+  });
 
   const toggleSockopt = (on: boolean) => {
     if (on) {
@@ -297,13 +389,34 @@ export default function InboundFormModal({
     }
   };
   const wgSecretKey = useWatch({ control, name: 'settings.secretKey' });
-  const wgPubKey = typeof wgSecretKey === 'string' && wgSecretKey.length > 0
-    ? Wireguard.generateKeypair(wgSecretKey).publicKey
-    : '';
+  const wgPubKey = deriveWireguardPublicKey(wgSecretKey);
 
   const regenInboundWg = () => {
     const kp = Wireguard.generateKeypair();
     setV('settings.secretKey', kp.privateKey);
+  };
+
+  // AmneziaWG uses the same Curve25519 keys as WireGuard, just nested under
+  // settings.server instead of flat on settings — see amneziawg.ts. Unlike
+  // WireGuard's Xray-native inbound (which re-derives its public key at
+  // runtime and never stores one), AmneziaWG's server.publicKey is a real,
+  // persisted field the Go backend reads directly, so it must be kept in
+  // sync even when the user free-types a new private key instead of using
+  // the regenerate button.
+  const awgPrivateKey = useWatch({ control, name: 'settings.server.privateKey' });
+  const awgPubKey = deriveWireguardPublicKey(awgPrivateKey);
+
+  useEffect(() => {
+    if (protocol === Protocols.AMNEZIAWG) {
+      setV('settings.server.publicKey', awgPubKey);
+    }
+    /* eslint-disable-next-line react-hooks/exhaustive-deps */
+  }, [awgPubKey, protocol]);
+
+  const regenInboundAwg = () => {
+    const kp = Wireguard.generateKeypair();
+    setV('settings.server.privateKey', kp.privateKey);
+    setV('settings.server.publicKey', kp.publicKey);
   };
 
   const matchesVlessAuth = (
@@ -312,8 +425,10 @@ export default function InboundFormModal({
   ) => {
     if (block?.id === authId) return true;
     const label = (block?.label || '').toLowerCase().replace(/[-_\s]/g, '');
-    if (authId === 'mlkem768') return label.includes('mlkem768') && !label.includes('xorpub') && !label.includes('random');
-    if (authId === 'x25519') return label.includes('x25519') && !label.includes('xorpub') && !label.includes('random');
+    if (authId === 'mlkem768')
+      return label.includes('mlkem768') && !label.includes('xorpub') && !label.includes('random');
+    if (authId === 'x25519')
+      return label.includes('x25519') && !label.includes('xorpub') && !label.includes('random');
     if (authId === 'mlkem768_xorpub') return label.includes('mlkem768') && label.includes('xorpub');
     if (authId === 'mlkem768_random') return label.includes('mlkem768') && label.includes('random');
     if (authId === 'x25519_xorpub') return label.includes('x25519') && label.includes('xorpub');
@@ -356,11 +471,16 @@ export default function InboundFormModal({
 
   useEffect(() => {
     if (!open) return;
-    const initial = mode === 'edit' && dbInbound
-      ? rawInboundToFormValues(dbInbound)
-      : buildAddModeValues();
+    const initial =
+      mode === 'edit' && dbInbound
+        ? withoutClients(rawInboundToFormValues(dbInbound))
+        : buildAddModeValues();
     methods.reset(initial);
+    setFormSession((n) => n + 1);
+    realityWatchDraft.current = null;
+    savedInboundId.current = null;
     setScanResult(null);
+    setActiveTab('basic');
     const initialTag = (initial.tag ?? '') as string;
     autoTagRef.current = isAutoInboundTag(initialTag, {
       port: initial.port ?? 0,
@@ -371,9 +491,9 @@ export default function InboundFormModal({
     });
     lastWrittenTagRef.current = initialTag;
     if (
-      mode === 'edit'
-      && dbInbound
-      && (dbInbound.protocol === Protocols.VLESS || dbInbound.protocol === Protocols.TROJAN)
+      mode === 'edit' &&
+      dbInbound &&
+      (dbInbound.protocol === Protocols.VLESS || dbInbound.protocol === Protocols.TROJAN)
     ) {
       loadFallbacks(dbInbound.id);
     } else {
@@ -410,8 +530,14 @@ export default function InboundFormModal({
    */
   useEffect(() => {
     if (!open) return;
-    if (!availableNodesFetched || !protocol) return;
+    if (!protocol) return;
     const current = getV('shareAddrStrategy') as InboundFormValues['shareAddrStrategy'] | undefined;
+    if (protocol === Protocols.MTPROTO) {
+      if (current !== 'listen') setV('shareAddrStrategy', 'listen');
+      if (getV('shareAddr')) setV('shareAddr', '');
+      return;
+    }
+    if (!availableNodesFetched) return;
     if (!nodeShareOptionAvailable && (current ?? 'node') === 'node') {
       setV('shareAddrStrategy', 'listen');
     }
@@ -432,8 +558,11 @@ export default function InboundFormModal({
       const next = getV('protocol') as string;
       const settings = createDefaultInboundSettings(next) ?? undefined;
       setV('settings', settings);
-      if (!NODE_ELIGIBLE_PROTOCOLS.has(next)) {
+      if (!NODE_ELIGIBLE_PROTOCOLS[next]) {
         setV('nodeId', null);
+      }
+      if (next !== Protocols.VLESS) {
+        setV('disableFlow', false);
       }
       if (next === Protocols.HYSTERIA) {
         setV('streamSettings', {
@@ -443,17 +572,26 @@ export default function InboundFormModal({
           tlsSettings: createHysteriaTlsSettingsWithDefaultCert(),
           finalmask: {
             tcp: [],
-            udp: [{
-              type: 'salamander',
-              settings: { password: RandomUtil.randomLowerAndNum(16) },
-            }],
+            udp: [
+              {
+                type: 'salamander',
+                settings: { password: RandomUtil.randomLowerAndNum(16) },
+              },
+            ],
           },
+        });
+      } else if (next === Protocols.MASQUE) {
+        setV('streamSettings', {
+          network: 'masque',
+          security: 'tls',
+          masqueSettings: { path: MASQUE_DEFAULT_PATH },
+          tlsSettings: createMasqueTlsSettingsWithDefaultCert(),
         });
       } else if (next === Protocols.WIREGUARD || next === Protocols.TUNNEL) {
         setV('streamSettings', { security: 'none' });
       } else {
         const current = getV('streamSettings') as { network?: string } | undefined;
-        if (current?.network === 'hysteria' || !current?.network) {
+        if (current?.network === 'hysteria' || current?.network === 'masque' || !current?.network) {
           setV('streamSettings', { network: 'tcp', security: 'none', tcpSettings: {} });
         }
       }
@@ -462,19 +600,14 @@ export default function InboundFormModal({
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
   }, [mode, methods]);
 
-  const submit = async () => {
-    if (!(await methods.trigger())) return;
-    /*
-     * getValues() returns the entire form store, including settings.clients and
-     * settings.fallbacks which have no bound field (clients are managed via the
-     * standalone Client modal, not this inbound modal). With shouldUnregister
-     * false those pass-through sub-trees survive from the reset object, so the
-     * update wire payload never silently drops every client on save.
-     */
+  const saveValues = async () => {
+    // settings.fallbacks has no bound field; shouldUnregister=false keeps it from
+    // the reset object. An edit sends no clients: the server keeps the stored ones.
     const values = methods.getValues() as InboundFormValues;
     const parsed = InboundFormSchema.safeParse(values);
     if (!parsed.success) {
       const issues = parsed.error.issues;
+      setActiveTab(tabForValidationPath(issues[0].path));
       messageApi.error(formatInboundValidation(issues, values, t));
       console.error(
         '[InboundFormModal] schema validation failed:',
@@ -482,20 +615,64 @@ export default function InboundFormModal({
       );
       return;
     }
+    if (saving) return;
+    if (!fallbacksLoaded) {
+      messageApi.error(t('pages.inbounds.fallbacks.saveFailed'));
+      return;
+    }
+    if (!isFallbackHost && fallbacks.length > 0) {
+      setActiveTab('protocol');
+      messageApi.error(
+        t(
+          hasVlessDecryption
+            ? 'pages.inbounds.fallbacks.decryptionConflict'
+            : 'pages.inbounds.fallbacks.needsTls',
+        ),
+      );
+      return;
+    }
+    if (
+      parsed.data.protocol === Protocols.SHADOWSOCKS &&
+      parsed.data.streamSettings?.security === 'reality' &&
+      parsed.data.settings?.network !== 'tcp'
+    ) {
+      setActiveTab('protocol');
+      messageApi.error(t('pages.inbounds.form.shadowsocksRealityTcpOnly'));
+      return;
+    }
     setSaving(true);
     try {
-      const payload = formValuesToWirePayload(parsed.data);
-      const url = mode === 'edit' && dbInbound
-        ? `/panel/api/inbounds/update/${dbInbound.id}`
+      const existingId = mode === 'edit' ? dbInbound?.id : savedInboundId.current;
+      const payload = formValuesToWirePayload(parsed.data, { omitClients: !!existingId });
+      const clearFallbacks = !isFallbackHost && hasStoredFallbacks;
+      const url = existingId
+        ? `/panel/api/inbounds/update/${existingId}`
         : '/panel/api/inbounds/add';
-      const msg = await HttpUtil.post(url, payload);
+      const msg =
+        existingId && clearFallbacks
+          ? await HttpUtil.post(url, payload, { params: { clearFallbacks: true } })
+          : await HttpUtil.post(url, payload);
       if (msg?.success) {
-        if (isFallbackHost) {
-          const obj = msg.obj as { id?: number; Id?: number } | null;
-          const masterId = mode === 'edit'
-            ? dbInbound!.id
-            : (obj?.id ?? obj?.Id ?? 0);
-          if (masterId) await saveFallbacks(masterId);
+        const obj = msg.obj as { id?: number; Id?: number } | null;
+        const masterId = existingId ?? obj?.id ?? obj?.Id ?? 0;
+        if (isFallbackHost && masterId) {
+          savedInboundId.current = masterId;
+          if (!(await saveFallbacks(masterId))) {
+            messageApi.error(t('pages.inbounds.fallbacks.saveFailed'));
+            return;
+          }
+        }
+        const watch = realityWatchDraft.current;
+        if (
+          mode === 'add' &&
+          masterId &&
+          parsed.data.streamSettings?.security === 'reality' &&
+          watch &&
+          (watch.auto || watch.spares.length)
+        ) {
+          await HttpUtil.post(`/panel/api/realityWatch/save/${masterId}`, watch, {
+            headers: { 'Content-Type': 'application/json' },
+          });
         }
         onSaved();
         onClose();
@@ -505,19 +682,29 @@ export default function InboundFormModal({
     }
   };
 
-  const title = mode === 'edit'
-    ? t('pages.inbounds.modifyInbound')
-    : t('pages.inbounds.addInbound');
+  /*
+   * Field errors render inline, but every tab is force-rendered, so an error on
+   * a hidden tab looks like a dead Save button — jump to it and say what broke.
+   */
+  const submit = methods.handleSubmit(saveValues, (errors) => {
+    const issue = firstRhfValidationIssue(errors);
+    if (!issue) return;
+    setActiveTab(tabForValidationPath(issue.path));
+    messageApi.error(formatInboundIssue(issue, methods.getValues(), t));
+  });
 
-  const okText = mode === 'edit'
-    ? t('pages.clients.submitEdit')
-    : t('create');
+  const title =
+    mode === 'edit' ? t('pages.inbounds.modifyInbound') : t('pages.inbounds.addInbound');
+
+  const okText = mode === 'edit' ? t('pages.clients.submitEdit') : t('create');
 
   const basicTab = (
     <>
-      <FormField name="enable" label={t('enable')} valueProp="checked">
-        <Switch />
-      </FormField>
+      {mode === 'add' && (
+        <FormField name="enable" label={t('enable')} valueProp="checked">
+          <Switch id="inbound-enable" />
+        </FormField>
+      )}
 
       <FormField name="remark" label={t('pages.inbounds.remark')}>
         <Input />
@@ -532,57 +719,97 @@ export default function InboundFormModal({
             allowClear
             options={selectableNodes.map((n) => ({
               value: n.id,
-              label: `${n.name}${n.status === 'offline' ? ' (offline)' : ''}`,
-              disabled: n.status === 'offline',
+              // Same rule as the clone target picker: only online is
+              // deployable (`unknown` = no heartbeat yet).
+              label: `${n.name}${n.status === 'online' ? '' : ` (${n.status || 'offline'})`}`,
+              disabled: n.status !== 'online',
             }))}
           />
         </FormField>
       )}
 
       <FormField name="protocol" label={t('pages.inbounds.protocol')}>
-        <Select id="protocol" disabled={mode === 'edit'} options={PROTOCOL_OPTIONS} />
+        <NativeSelect id="protocol" disabled={mode === 'edit'} options={PROTOCOL_OPTIONS} />
       </FormField>
+
+      {open && mode === 'edit' && dbInbound && (
+        <>
+          <FormField name="tag" label={t('pages.inbounds.changeIdLabel')}>
+            <Input />
+          </FormField>
+          <InboundTagPreview inboundId={dbInbound.id} originalTag={dbInbound.tag} tag={wTag} />
+        </>
+      )}
 
       <FormField
         name="listen"
-        label={labelWithHint(t('pages.inbounds.address'), t('pages.inbounds.form.listenHelp'))}
+        label={t('pages.inbounds.address')}
+        tooltip={t('pages.inbounds.form.listenHelp')}
       >
         <Input placeholder={t('pages.inbounds.monitorDesc')} />
       </FormField>
 
-      <FormField
-        name="shareAddrStrategy"
-        label={labelWithHint(t('pages.inbounds.form.shareAddrStrategy'), t('pages.inbounds.form.shareAddrStrategyHelp'))}
-      >
-        <Select
-          options={SHARE_ADDR_STRATEGIES
-            .filter((strategy) => strategy !== 'node' || nodeShareOptionAvailable)
-            .map((strategy) => ({
-              value: strategy,
-              label: t(`pages.inbounds.form.shareAddrStrategyOptions.${strategy}`),
-            }))}
-        />
-      </FormField>
+      {protocol !== Protocols.MTPROTO && (
+        <>
+          <FormField
+            name="shareAddrStrategy"
+            label={t('pages.inbounds.form.shareAddrStrategy')}
+            tooltip={t('pages.inbounds.form.shareAddrStrategyHelp')}
+          >
+            <NativeSelect
+              options={SHARE_ADDR_STRATEGIES.filter(
+                (strategy) => strategy !== 'node' || nodeShareOptionAvailable,
+              ).map((strategy) => ({
+                value: strategy,
+                label: t(`pages.inbounds.form.shareAddrStrategyOptions.${strategy}`),
+              }))}
+            />
+          </FormField>
 
-      {shareAddrStrategy === 'custom' && (
-        <FormField
-          name="shareAddr"
-          label={labelWithHint(t('pages.inbounds.form.shareAddr'), t('pages.inbounds.form.shareAddrHelp'))}
-          rules={{
-            validate: (value) =>
-              isValidShareAddrInput(String(value ?? '')) || t('pages.inbounds.form.shareAddrHelp'),
-          }}
-        >
-          <Input placeholder="edge.example.com" />
-        </FormField>
+          {shareAddrStrategy === 'custom' && (
+            <FormField
+              name="shareAddr"
+              label={t('pages.inbounds.form.shareAddr')}
+              tooltip={t('pages.inbounds.form.shareAddrHelp')}
+              rules={{
+                validate: (value) =>
+                  isValidShareAddrInput(String(value ?? '')) ||
+                  t('pages.inbounds.form.shareAddrHelp'),
+              }}
+            >
+              <Input placeholder="edge.example.com" />
+            </FormField>
+          )}
+        </>
       )}
 
       <FormField
         name="subSortIndex"
-        label={labelWithHint(t('pages.inbounds.form.subSortIndex'), t('pages.inbounds.form.subSortIndexHelp'))}
+        label={t('pages.inbounds.form.subSortIndex')}
+        tooltip={t('pages.inbounds.form.subSortIndexHelp')}
       >
-        <InputNumber min={1} />
+        <InputNumber />
       </FormField>
+
+      <FormField
+        name="excludeFromSub"
+        valueProp="checked"
+        label={t('pages.inbounds.form.excludeFromSub')}
+        tooltip={t('pages.inbounds.form.excludeFromSubHelp')}
+      >
+        <Switch />
+      </FormField>
+
+      {protocol === Protocols.VLESS && (
+        <FormField
+          name="disableFlow"
+          valueProp="checked"
+          label={t('pages.inbounds.form.disableFlow')}
+          tooltip={t('pages.inbounds.form.disableFlowHelp')}
+        >
+          <Switch />
+        </FormField>
+      )}
 
       <FormField
         name="port"
@@ -593,13 +820,13 @@ export default function InboundFormModal({
       </FormField>
 
       <Form.Item
-        label={
-          <Tooltip title={t('pages.inbounds.meansNoLimit')}>
-            {t('pages.inbounds.totalFlow')}
-          </Tooltip>
-        }
+        htmlFor={`${uid}-totalFlow`}
+        label={t('pages.inbounds.totalFlow')}
+        tooltip={t('pages.inbounds.meansNoLimit')}
       >
         <InputNumber
+          id={`${uid}-totalFlow`}
+          aria-describedby={`${uid}-totalFlow-hint`}
           value={wTotal ? Math.round((wTotal / SizeFormatter.ONE_GB) * 100) / 100 : 0}
           min={0}
           step={1}
@@ -608,10 +835,13 @@ export default function InboundFormModal({
             setV('total', bytes);
           }}
         />
+        <span id={`${uid}-totalFlow-hint`} hidden>
+          {t('pages.inbounds.meansNoLimit')}
+        </span>
       </Form.Item>
 
       <FormField name="trafficReset" label={t('pages.inbounds.periodicTrafficResetTitle')}>
-        <Select
+        <NativeSelect
           options={TRAFFIC_RESETS.map((r) => ({
             value: r,
             label: t(`pages.inbounds.periodicTrafficReset.${r}`),
@@ -619,23 +849,52 @@ export default function InboundFormModal({
         />
       </FormField>
 
+      {trafficReset === 'monthly' && (
+        <FormField
+          name="trafficResetDay"
+          label={t('pages.inbounds.periodicTrafficResetDay')}
+          rules={{ validate: rhfZodValidate(InboundDbFieldsSchema.shape.trafficResetDay) }}
+        >
+          <InputNumber min={1} max={31} />
+        </FormField>
+      )}
+
+      {trafficReset !== 'never' && (
+        <FormField
+          name="preserveClientTraffic"
+          valueProp="checked"
+          label={t('pages.inbounds.preserveClientTraffic')}
+          tooltip={
+            <span style={{ whiteSpace: 'pre-line' }}>
+              {t('pages.inbounds.preserveClientTrafficHelp')}
+            </span>
+          }
+        >
+          <Switch />
+        </FormField>
+      )}
+
       <Form.Item
-        label={
-          <Tooltip title={t('pages.inbounds.leaveBlankToNeverExpire')}>
-            {t('pages.inbounds.expireDate')}
-          </Tooltip>
-        }
+        htmlFor={`${uid}-expiryTime`}
+        label={t('pages.inbounds.expireDate')}
+        tooltip={t('pages.inbounds.leaveBlankToNeverExpire')}
       >
         <DateTimePicker
+          id={`${uid}-expiryTime`}
+          aria-describedby={`${uid}-expiryTime-hint`}
           value={wExpiry > 0 ? dayjs(wExpiry) : null}
           onChange={(d) => setV('expiryTime', d ? d.valueOf() : 0)}
         />
+        <span id={`${uid}-expiryTime-hint`} hidden>
+          {t('pages.inbounds.leaveBlankToNeverExpire')}
+        </span>
       </Form.Item>
     </>
   );
 
   const fallbacksCard = (
     <FallbacksCard
+      canAdd={isFallbackHost && fallbacksLoaded}
       fallbacks={fallbacks}
       fallbackChildOptions={fallbackChildOptions}
       addFallback={addFallback}
@@ -648,7 +907,21 @@ export default function InboundFormModal({
 
   const protocolTab = (
     <>
-      {protocol === Protocols.WIREGUARD && <WireguardFields wgPubKey={wgPubKey} regenInboundWg={regenInboundWg} />}
+      {protocol === Protocols.WIREGUARD && (
+        <WireguardFields wgPubKey={wgPubKey} regenInboundWg={regenInboundWg} />
+      )}
+
+      {protocol === Protocols.AMNEZIAWG && (
+        <AmneziawgFields
+          awgPubKey={awgPubKey}
+          regenInboundAwg={regenInboundAwg}
+          editing={mode === 'edit'}
+        />
+      )}
+
+      {protocol === Protocols.TUIC && <TuicFields />}
+
+      {protocol === Protocols.MASQUE && <MasqueSettingsFields />}
 
       {protocol === Protocols.TUN && <TunFields />}
 
@@ -661,11 +934,31 @@ export default function InboundFormModal({
 
       {protocol === Protocols.SHADOWSOCKS && <ShadowsocksFields isSSWith2022={isSSWith2022} />}
 
-      {protocol === Protocols.VLESS && <VlessFields saving={saving} selectedVlessAuth={selectedVlessAuth} vlessAuthKind={vlessAuthKind} network={network} security={security} getNewVlessEnc={getNewVlessEnc} clearVlessEnc={clearVlessEnc} />}
+      {protocol === Protocols.VLESS && (
+        <VlessFields
+          saving={saving}
+          selectedVlessAuth={selectedVlessAuth}
+          vlessAuthKind={vlessAuthKind}
+          network={network}
+          security={security}
+          getNewVlessEnc={getNewVlessEnc}
+          clearVlessEnc={clearVlessEnc}
+        />
+      )}
 
-      {isFallbackHost && fallbacksCard}
-      {(protocol === Protocols.VLESS || protocol === Protocols.TROJAN)
-        && network === 'tcp' && !isFallbackHost && (
+      {(isFallbackHost || fallbacks.length > 0) && fallbacksCard}
+      {hasVlessDecryption && (
+        <Alert
+          className="mt-12"
+          type="warning"
+          showIcon
+          title={t('pages.inbounds.fallbacks.decryptionConflict')}
+        />
+      )}
+      {(protocol === Protocols.VLESS || protocol === Protocols.TROJAN) &&
+        network === 'tcp' &&
+        !hasVlessDecryption &&
+        !isFallbackHost && (
           <Alert
             className="mt-12"
             type="info"
@@ -682,11 +975,28 @@ export default function InboundFormModal({
    * FinalMask mkcp-legacy UDP mask when moving to mKCP (removed otherwise).
    */
   const onNetworkChange = (next: string) => {
-    const ALL = ['tcpSettings', 'kcpSettings', 'wsSettings', 'grpcSettings', 'httpupgradeSettings', 'xhttpSettings'];
+    const ALL = [
+      'tcpSettings',
+      'kcpSettings',
+      'wsSettings',
+      'grpcSettings',
+      'httpupgradeSettings',
+      'xhttpSettings',
+      'xdriveSettings',
+    ];
     const current = (getV('streamSettings') as Record<string, unknown>) ?? {};
     const cleaned: Record<string, unknown> = { ...current, network: next };
     for (const k of ALL) {
       if (k !== `${next}Settings`) delete cleaned[k];
+    }
+    if (next === 'xdrive') {
+      /* The core would read the inbound's TLS as the storage API's client TLS. */
+      cleaned.security = 'none';
+      delete cleaned.tlsSettings;
+      delete cleaned.realitySettings;
+    } else {
+      delete cleaned.address;
+      delete cleaned.port;
     }
     cleaned[`${next}Settings`] = newStreamSlice(next);
     if (next === 'kcp') {
@@ -705,9 +1015,17 @@ export default function InboundFormModal({
     } else {
       const fm = cleaned.finalmask as Record<string, unknown> | undefined;
       if (fm && Array.isArray(fm.udp)) {
-        const udp = (fm.udp as unknown[]).filter((m) => (m as { type?: string })?.type !== 'mkcp-legacy');
+        const udp = (fm.udp as unknown[]).filter(
+          (m) => (m as { type?: string })?.type !== 'mkcp-legacy',
+        );
         cleaned.finalmask = { ...fm, udp };
       }
+    }
+    /* WebSocket needs HTTP/1.1 for its handshake; the TLS default
+     * ALPN ['h2','http/1.1'] makes the server negotiate h2 (see #6782). */
+    if (next === 'ws' && cleaned.security === 'tls') {
+      const tls = (cleaned.tlsSettings as Record<string, unknown> | undefined) ?? {};
+      cleaned.tlsSettings = { ...tls, alpn: ['http/1.1'] };
     }
     setV('streamSettings', cleaned);
   };
@@ -715,8 +1033,9 @@ export default function InboundFormModal({
   const streamTab = (
     <>
       {hasSelectableTransport && (
-        <Form.Item label={t('transmission')}>
-          <Select
+        <Form.Item htmlFor={`${uid}-network`} label={t('transmission')}>
+          <NativeSelect
+            id={`${uid}-network`}
             style={{ width: '75%' }}
             value={network}
             onChange={onNetworkChange}
@@ -727,6 +1046,7 @@ export default function InboundFormModal({
               { value: 'grpc', label: 'gRPC' },
               { value: 'httpupgrade', label: 'HTTPUpgrade' },
               { value: 'xhttp', label: 'XHTTP' },
+              ...(protocol === Protocols.VLESS ? [{ value: 'xdrive', label: 'XDRIVE' }] : []),
             ]}
           />
         </Form.Item>
@@ -736,6 +1056,8 @@ export default function InboundFormModal({
           isn't user-selectable (always 'hysteria'), so the network
           dropdown is hidden above. */}
       {protocol === Protocols.HYSTERIA && <HysteriaFields />}
+
+      {protocol === Protocols.MASQUE && <MasqueStreamFields />}
 
       {hasSelectableTransport && (
         <>
@@ -750,6 +1072,8 @@ export default function InboundFormModal({
           {network === 'httpupgrade' && <HttpUpgradeForm />}
 
           {network === 'kcp' && <KcpForm />}
+
+          {network === 'xdrive' && <XDriveForm />}
         </>
       )}
 
@@ -772,6 +1096,7 @@ export default function InboundFormModal({
               onChange={field.onChange}
               network={network}
               protocol={protocol}
+              side="server"
             />
           )}
         />
@@ -780,13 +1105,20 @@ export default function InboundFormModal({
   );
 
   const tlsOk = canEnableTls({ protocol, streamSettings: { network, security } });
-  const realityOk = canEnableReality({ protocol, streamSettings: { network, security } });
-  const tlsOnly = protocol === Protocols.HYSTERIA;
+  const realityOk = canEnableReality({
+    protocol,
+    settings: { network: typeof wSsNetwork === 'string' ? wSsNetwork : undefined },
+    streamSettings: { network, security },
+  });
+  const tlsOnly = protocol === Protocols.HYSTERIA || protocol === Protocols.MASQUE;
 
   const securityTab = (
     <>
-      <Form.Item label={t('pages.inbounds.securityTab')}>
+      <Form.Item
+        label={<span id={`${uid}-security-label`}>{t('pages.inbounds.securityTab')}</span>}
+      >
         <Radio.Group
+          aria-labelledby={`${uid}-security-label`}
           value={security}
           buttonStyle="solid"
           disabled={!tlsOk}
@@ -797,6 +1129,12 @@ export default function InboundFormModal({
           {realityOk && <Radio.Button value="reality">Reality</Radio.Button>}
         </Radio.Group>
       </Form.Item>
+      {protocol === Protocols.SHADOWSOCKS && security === 'reality' && wSsNetwork !== 'tcp' && (
+        <Alert type="error" showIcon title={t('pages.inbounds.form.shadowsocksRealityTcpOnly')} />
+      )}
+      {protocol === Protocols.SHADOWSOCKS && security === 'reality' && wSsNetwork === 'tcp' && (
+        <Alert type="info" showIcon title={t('pages.inbounds.form.shadowsocksRealityJsonOnly')} />
+      )}
 
       {security === 'tls' && (
         <TlsForm
@@ -824,6 +1162,17 @@ export default function InboundFormModal({
           clearRealityKeypair={clearRealityKeypair}
           genMldsa65={genMldsa65}
           clearMldsa65={clearMldsa65}
+          inboundId={mode === 'edit' && dbInbound ? dbInbound.id : null}
+          onNode={typeof dbInbound?.nodeId === 'number'}
+          messageApi={messageApi}
+          onWatchDraftChange={(entry) => {
+            realityWatchDraft.current = entry;
+          }}
+          onWatchSwitched={(target, serverNames) => {
+            methods.setValue('streamSettings.realitySettings.target', target);
+            methods.setValue('streamSettings.realitySettings.serverNames', serverNames);
+            setScanResult(null);
+          }}
         />
       )}
     </>
@@ -846,10 +1195,11 @@ export default function InboundFormModal({
               label: t('pages.inbounds.advanced.all'),
               children: (
                 <>
-                  <div className="advanced-editor-meta">
-                    {t('pages.inbounds.advanced.allHelp')}
-                  </div>
-                  <AdvancedAllEditor streamEnabled={streamEnabled} sniffingEnabled={sniffingSupported} />
+                  <div className="advanced-editor-meta">{t('pages.inbounds.advanced.allHelp')}</div>
+                  <AdvancedAllEditor
+                    streamEnabled={streamEnabled}
+                    sniffingEnabled={sniffingSupported}
+                  />
                 </>
               ),
             },
@@ -872,44 +1222,48 @@ export default function InboundFormModal({
               ),
             },
             ...(streamEnabled
-              ? [{
-                key: 'stream',
-                label: t('pages.inbounds.advanced.stream'),
-                children: (
-                  <>
-                    <div className="advanced-editor-meta">
-                      {t('pages.inbounds.advanced.streamHelp')}{' '}
-                      <code>{'{ streamSettings: { ... } }'}</code>.
-                    </div>
-                    <AdvancedSliceEditor
-                      path="streamSettings"
-                      wrapKey="streamSettings"
-                      minHeight="320px"
-                      maxHeight="540px"
-                    />
-                  </>
-                ),
-              }]
+              ? [
+                  {
+                    key: 'stream',
+                    label: t('pages.inbounds.advanced.stream'),
+                    children: (
+                      <>
+                        <div className="advanced-editor-meta">
+                          {t('pages.inbounds.advanced.streamHelp')}{' '}
+                          <code>{'{ streamSettings: { ... } }'}</code>.
+                        </div>
+                        <AdvancedSliceEditor
+                          path="streamSettings"
+                          wrapKey="streamSettings"
+                          minHeight="320px"
+                          maxHeight="540px"
+                        />
+                      </>
+                    ),
+                  },
+                ]
               : []),
             ...(sniffingSupported
-              ? [{
-                key: 'sniffing',
-                label: t('pages.inbounds.advanced.sniffing'),
-                children: (
-                  <>
-                    <div className="advanced-editor-meta">
-                      {t('pages.inbounds.advanced.sniffingHelp')}{' '}
-                      <code>{'{ sniffing: { ... } }'}</code>.
-                    </div>
-                    <AdvancedSliceEditor
-                      path="sniffing"
-                      wrapKey="sniffing"
-                      minHeight="240px"
-                      maxHeight="420px"
-                    />
-                  </>
-                ),
-              }]
+              ? [
+                  {
+                    key: 'sniffing',
+                    label: t('pages.inbounds.advanced.sniffing'),
+                    children: (
+                      <>
+                        <div className="advanced-editor-meta">
+                          {t('pages.inbounds.advanced.sniffingHelp')}{' '}
+                          <code>{'{ sniffing: { ... } }'}</code>.
+                        </div>
+                        <AdvancedSliceEditor
+                          path="sniffing"
+                          wrapKey="sniffing"
+                          minHeight="240px"
+                          maxHeight="420px"
+                        />
+                      </>
+                    ),
+                  },
+                ]
               : []),
           ]}
         />
@@ -920,8 +1274,9 @@ export default function InboundFormModal({
   const sniffingTab = <SniffingTab />;
 
   return (
-    <>
+    <ConfigProvider virtual={false} getPopupContainer={inboundPopupContainer}>
       {messageContextHolder}
+      {modalContextHolder}
       <Modal
         open={open}
         title={title}
@@ -933,6 +1288,11 @@ export default function InboundFormModal({
         onOk={submit}
         onCancel={onClose}
         destroyOnHidden
+        modalRender={(content) => (
+          <div role="presentation" onKeyDown={loopInboundFocus}>
+            {content}
+          </div>
+        )}
       >
         <FormProvider {...methods}>
           <Form
@@ -941,36 +1301,83 @@ export default function InboundFormModal({
             wrapperCol={{ sm: { span: 14 } }}
             labelWrap
           >
-            <Tabs items={[
-              { key: 'basic', label: t('pages.xray.basicTemplate'), children: basicTab, forceRender: true },
-              ...(([
-                Protocols.VLESS,
-                Protocols.SHADOWSOCKS,
-                Protocols.HTTP,
-                Protocols.MIXED,
-                Protocols.TUNNEL,
-                Protocols.TUN,
-                Protocols.WIREGUARD,
-                Protocols.MTPROTO,
-              ] as string[]).includes(protocol) || isFallbackHost
-                ? [{ key: 'protocol', label: t('pages.inbounds.protocol'), children: protocolTab, forceRender: true }]
-                : []),
-              ...(streamEnabled
-                ? [
-                  { key: 'stream', label: t('pages.inbounds.streamTab'), children: streamTab, forceRender: true },
-                  ...(protocol !== Protocols.WIREGUARD && protocol !== Protocols.TUNNEL
-                    ? [{ key: 'security', label: t('pages.inbounds.securityTab'), children: securityTab, forceRender: true }]
-                    : []),
-                ]
-                : []),
-              ...(sniffingSupported
-                ? [{ key: 'sniffing', label: t('pages.inbounds.sniffingTab'), children: sniffingTab, forceRender: true }]
-                : []),
-              { key: 'advanced', label: t('pages.xray.advancedTemplate'), children: advancedTab, forceRender: true },
-            ]} />
+            <Tabs
+              activeKey={activeTab}
+              onChange={setActiveTab}
+              items={[
+                {
+                  key: 'basic',
+                  label: t('pages.xray.basicTemplate'),
+                  children: basicTab,
+                  forceRender: true,
+                },
+                ...((
+                  [
+                    Protocols.VLESS,
+                    Protocols.SHADOWSOCKS,
+                    Protocols.HTTP,
+                    Protocols.MIXED,
+                    Protocols.TUNNEL,
+                    Protocols.TUN,
+                    Protocols.WIREGUARD,
+                    Protocols.MTPROTO,
+                    Protocols.AMNEZIAWG,
+                    Protocols.TUIC,
+                    Protocols.MASQUE,
+                  ] as string[]
+                ).includes(protocol) ||
+                isFallbackHost ||
+                fallbacks.length > 0
+                  ? [
+                      {
+                        key: 'protocol',
+                        label: t('pages.inbounds.protocol'),
+                        children: protocolTab,
+                        forceRender: true,
+                      },
+                    ]
+                  : []),
+                ...(streamEnabled
+                  ? [
+                      {
+                        key: 'stream',
+                        label: t('pages.inbounds.streamTab'),
+                        children: streamTab,
+                        forceRender: true,
+                      },
+                      ...(protocol !== Protocols.WIREGUARD && protocol !== Protocols.TUNNEL
+                        ? [
+                            {
+                              key: 'security',
+                              label: t('pages.inbounds.securityTab'),
+                              children: securityTab,
+                              forceRender: true,
+                            },
+                          ]
+                        : []),
+                    ]
+                  : []),
+                ...(sniffingSupported
+                  ? [
+                      {
+                        key: 'sniffing',
+                        label: t('pages.inbounds.sniffingTab'),
+                        children: sniffingTab,
+                        forceRender: true,
+                      },
+                    ]
+                  : []),
+                {
+                  key: 'advanced',
+                  label: t('pages.xray.advancedTemplate'),
+                  children: advancedTab,
+                  forceRender: true,
+                },
+              ]}
+            />
           </Form>
         </FormProvider>
       </Modal>
-    </>
+    </ConfigProvider>
   );
 }

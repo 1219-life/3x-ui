@@ -1,4 +1,6 @@
 import type { NodeRecord } from '@/api/queries/useNodesQuery';
+import type { HostRecord } from '@/schemas/api/host';
+import type { InboundSummaryCounts } from '@/generated/types';
 
 export interface StreamHints {
   network: string;
@@ -15,6 +17,8 @@ export type ProtocolFlags = {
   isMixed?: boolean;
   isHTTP?: boolean;
   isWireguard?: boolean;
+  isAmneziawg?: boolean;
+  isTuic?: boolean;
   isTunnel?: boolean;
 };
 
@@ -42,7 +46,12 @@ export interface ClientCountEntry {
   depleted: string[];
   expiring: string[];
   online: string[];
+  onlineAttribution?: 'pending' | 'unavailable' | 'inbound' | 'node' | 'unsupported';
+  summary?: InboundSummaryCounts;
+  onlineTotal?: number | null;
 }
+
+export type ClientBadgeCategory = 'active' | 'disabled' | 'depleted' | 'online';
 
 export interface InboundSpeedEntry {
   up: number;
@@ -50,9 +59,9 @@ export interface InboundSpeedEntry {
 }
 
 export type RowAction =
+  | 'move'
   | 'edit'
   | 'showInfo'
-  | 'qrcode'
   | 'export'
   | 'subs'
   | 'clipboard'
@@ -66,6 +75,7 @@ export type GeneralAction = 'import' | 'export' | 'subs' | 'resetInbounds';
 export interface InboundListProps {
   dbInbounds: DBInboundRecord[];
   clientCount: Record<number, ClientCountEntry>;
+  clientCountsPending: boolean;
   onlineClients: string[];
   lastOnlineMap: Record<string, number>;
   inboundSpeed: Record<number, InboundSpeedEntry>;
@@ -76,6 +86,7 @@ export interface InboundListProps {
   subEnable: boolean;
   nodesById: Map<number, NodeRecord>;
   hasActiveNode: boolean;
+  hosts: HostRecord[];
   onAddInbound: () => void;
   onGeneralAction: (key: GeneralAction) => void;
   onRowAction: (action: { key: RowAction; dbInbound: DBInboundRecord }) => void;

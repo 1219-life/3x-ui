@@ -8,10 +8,10 @@
   --color-border: rgba(255, 255, 255, 0.6);
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.04), 0 18px 50px rgba(99, 102, 241, 0.18);
   --blob-1: rgba(99, 102, 241, 0.55);
-  --blob-2: rgba(236, 72, 153, 0.50);
-  --blob-3: rgba(20, 184, 166, 0.40);
+  --blob-2: rgba(236, 72, 153, 0.5);
+  --blob-3: rgba(20, 184, 166, 0.4);
   --blob-4: rgba(251, 191, 36, 0.35);
-  --blob-5: rgba(56, 189, 248, 0.40);
+  --blob-5: rgba(56, 189, 248, 0.4);
   --grid-color: rgba(99, 102, 241, 0.06);
   --vignette: radial-gradient(ellipse at center, transparent 30%, rgba(0, 0, 0, 0.05) 100%);
 
@@ -28,13 +28,13 @@
   --color-text: rgba(255, 255, 255, 0.92);
   --color-text-subtle: rgba(255, 255, 255, 0.55);
   --color-accent: #3b82f6;
-  --color-border: rgba(255, 255, 255, 0.10);
+  --color-border: rgba(255, 255, 255, 0.1);
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.4), 0 20px 60px rgba(59, 130, 246, 0.22);
   --blob-1: rgba(96, 165, 250, 0.42);
   --blob-2: rgba(59, 130, 246, 0.42);
   --blob-3: rgba(37, 99, 235, 0.35);
   --blob-4: rgba(251, 146, 60, 0.18);
-  --blob-5: rgba(129, 140, 248, 0.30);
+  --blob-5: rgba(129, 140, 248, 0.3);
   --grid-color: rgba(255, 255, 255, 0.04);
   --vignette: radial-gradient(ellipse at center, transparent 25%, rgba(0, 0, 0, 0.5) 100%);
   background: radial-gradient(ellipse at 25% 20%, #152038 0%, #0d1117 60%);
@@ -45,9 +45,9 @@
   --bg-card: rgba(15, 17, 28, 0.6);
   --bg-card-solid: #101013;
   --color-border: rgba(255, 255, 255, 0.06);
-  --blob-1: rgba(99, 102, 241, 0.30);
+  --blob-1: rgba(99, 102, 241, 0.3);
   --blob-2: rgba(236, 72, 153, 0.22);
-  --blob-3: rgba(34, 211, 238, 0.20);
+  --blob-3: rgba(34, 211, 238, 0.2);
   --blob-4: rgba(251, 146, 60, 0.15);
   --blob-5: rgba(168, 85, 247, 0.25);
   --grid-color: rgba(255, 255, 255, 0.025);
@@ -64,24 +64,32 @@
   max-width: 900px;
   max-height: 900px;
   border-radius: 50%;
-  filter: blur(100px);
   pointer-events: none;
   z-index: 0;
-  will-change: transform;
 }
 
 .login-app::before {
   top: -25vw;
   left: -20vw;
-  background: radial-gradient(circle, var(--blob-1) 0%, transparent 65%);
-  animation: blob-drift-a 24s ease-in-out infinite alternate;
+  background: radial-gradient(
+    circle closest-side,
+    color-mix(in srgb, var(--blob-1) 68%, transparent) 0%,
+    color-mix(in srgb, var(--blob-1) 32%, transparent) 42%,
+    color-mix(in srgb, var(--blob-1) 9%, transparent) 72%,
+    transparent 100%
+  );
 }
 
 .login-app::after {
   bottom: -25vw;
   right: -20vw;
-  background: radial-gradient(circle, var(--blob-2) 0%, transparent 65%);
-  animation: blob-drift-b 30s ease-in-out infinite alternate;
+  background: radial-gradient(
+    circle closest-side,
+    color-mix(in srgb, var(--blob-2) 68%, transparent) 0%,
+    color-mix(in srgb, var(--blob-2) 32%, transparent) 42%,
+    color-mix(in srgb, var(--blob-2) 9%, transparent) 72%,
+    transparent 100%
+  );
 }
 
 .login-content::before {
@@ -94,12 +102,16 @@
   max-width: 700px;
   max-height: 700px;
   border-radius: 50%;
-  background: radial-gradient(circle, var(--blob-3) 0%, transparent 65%);
-  filter: blur(100px);
+  background: radial-gradient(
+    circle closest-side,
+    color-mix(in srgb, var(--blob-3) 68%, transparent) 0%,
+    color-mix(in srgb, var(--blob-3) 32%, transparent) 42%,
+    color-mix(in srgb, var(--blob-3) 9%, transparent) 72%,
+    transparent 100%
+  );
+  transform: translate(-50%, -50%);
   pointer-events: none;
   z-index: 0;
-  will-change: transform;
-  animation: blob-drift-c 36s ease-in-out infinite alternate;
 }
 
 .login-content::after {
@@ -112,12 +124,15 @@
   max-width: 500px;
   max-height: 500px;
   border-radius: 50%;
-  background: radial-gradient(circle, var(--blob-4) 0%, transparent 65%);
-  filter: blur(90px);
+  background: radial-gradient(
+    circle closest-side,
+    color-mix(in srgb, var(--blob-4) 68%, transparent) 0%,
+    color-mix(in srgb, var(--blob-4) 32%, transparent) 42%,
+    color-mix(in srgb, var(--blob-4) 9%, transparent) 72%,
+    transparent 100%
+  );
   pointer-events: none;
   z-index: 0;
-  will-change: transform;
-  animation: blob-drift-d 28s ease-in-out infinite alternate;
 }
 
 .login-wrapper::before {
@@ -130,12 +145,15 @@
   max-width: 500px;
   max-height: 500px;
   border-radius: 50%;
-  background: radial-gradient(circle, var(--blob-5) 0%, transparent 65%);
-  filter: blur(90px);
+  background: radial-gradient(
+    circle closest-side,
+    color-mix(in srgb, var(--blob-5) 68%, transparent) 0%,
+    color-mix(in srgb, var(--blob-5) 32%, transparent) 42%,
+    color-mix(in srgb, var(--blob-5) 9%, transparent) 72%,
+    transparent 100%
+  );
   pointer-events: none;
   z-index: 0;
-  will-change: transform;
-  animation: blob-drift-e 32s ease-in-out infinite alternate;
 }
 
 .login-wrapper::after {
@@ -151,46 +169,6 @@
   mask-image: radial-gradient(ellipse at center, black 30%, transparent 75%);
   pointer-events: none;
   z-index: 0;
-}
-
-@keyframes blob-drift-a {
-  0% { transform: translate(0, 0) scale(1); }
-  50% { transform: translate(18vw, 10vh) scale(1.15); }
-  100% { transform: translate(34vw, 22vh) scale(1.25); }
-}
-
-@keyframes blob-drift-b {
-  0% { transform: translate(0, 0) scale(1); }
-  50% { transform: translate(-16vw, -10vh) scale(1.12); }
-  100% { transform: translate(-30vw, -22vh) scale(1.2); }
-}
-
-@keyframes blob-drift-c {
-  0% { transform: translate(-50%, -50%) scale(1); }
-  50% { transform: translate(-20%, -20%) scale(1.1); }
-  100% { transform: translate(-80%, -10%) scale(1.05); }
-}
-
-@keyframes blob-drift-d {
-  0% { transform: translate(0, 0) scale(0.9); }
-  50% { transform: translate(-12vw, 14vh) scale(1.05); }
-  100% { transform: translate(8vw, -8vh) scale(1.1); }
-}
-
-@keyframes blob-drift-e {
-  0% { transform: translate(0, 0) scale(1); }
-  50% { transform: translate(14vw, -8vh) scale(1.1); }
-  100% { transform: translate(-6vw, 12vh) scale(1.15); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .login-app::before,
-  .login-app::after,
-  .login-content::before,
-  .login-content::after,
-  .login-wrapper::before {
-    animation: none;
-  }
 }
 
 .login-app .ant-layout-content {
@@ -216,7 +194,7 @@
   gap: 8px;
 }
 
-.toolbar-btn {
+.login-toolbar-btn {
   width: 40px;
   height: 40px;
   min-width: 40px;
@@ -224,7 +202,7 @@
   padding: 0;
 }
 
-.toolbar-btn .anticon {
+.login-toolbar-btn .anticon {
   font-size: 18px;
 }
 
@@ -267,7 +245,9 @@
     rgba(255, 255, 255, 0) 40%,
     rgba(99, 102, 241, 0.25) 80%
   );
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
   pointer-events: none;
@@ -278,7 +258,7 @@
     135deg,
     rgba(255, 255, 255, 0.15),
     rgba(255, 255, 255, 0) 40%,
-    rgba(59, 130, 246, 0.40) 80%
+    rgba(59, 130, 246, 0.4) 80%
   );
 }
 
@@ -340,18 +320,6 @@
 .welcome b {
   display: inline-block;
   font-weight: inherit;
-  animation: headline-in 280ms ease both;
-}
-
-@keyframes headline-in {
-  0% { opacity: 0; transform: translateY(6px); }
-  100% { opacity: 1; transform: translateY(0); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .welcome b {
-    animation: none;
-  }
 }
 
 .login-form .ant-form-item-label > label {
@@ -365,10 +333,15 @@
   -webkit-text-fill-color: var(--color-text) !important;
   -webkit-box-shadow: 0 0 0 1000px var(--bg-card-solid) inset !important;
   box-shadow: 0 0 0 1000px var(--bg-card-solid) inset !important;
-  transition: background-color 9999s ease-in-out 0s, color 9999s ease-in-out 0s;
+  transition:
+    background-color 9999s ease-in-out 0s,
+    color 9999s ease-in-out 0s;
 }
 
 .submit-row {
   margin-bottom: 0;
 }
 
+.login-sponsor {
+  margin-top: 20px;
+}

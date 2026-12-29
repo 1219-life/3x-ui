@@ -6,27 +6,18 @@ import {
   buildShareLinks,
   buildBase64Subscription,
   buildJsonSubscription,
-  type SubClient,
   type SubUrlInput,
 } from '@/lib/xray/subscription';
+import {
+  subscriptionClientsFromRows,
+  usesRealityFields,
+  type ClientProtocol,
+  type ClientRow,
+} from '@/lib/xray/subscription-builder';
 import type { Network, Security } from '@/lib/xray/outbounds';
 import { ToolFrame } from './tool-frame';
 import { TextField, SelectField, CheckboxField } from './shared/fields';
 import { OutputBlock } from './shared/output-block';
-
-type ClientProtocol = 'vless' | 'vmess' | 'trojan' | 'ss';
-
-interface ClientRow {
-  protocol: ClientProtocol;
-  remark: string;
-  address: string;
-  port: string;
-  credential: string; // id (vless/vmess) or password (trojan/ss)
-  method: string; // ss
-  network: Network;
-  security: Security;
-  sni: string;
-}
 
 const PROTOCOLS: readonly ClientProtocol[] = ['vless', 'vmess', 'trojan', 'ss'];
 const NETWORKS: readonly Network[] = ['tcp', 'kcp', 'ws', 'grpc', 'httpupgrade', 'xhttp'];
@@ -44,33 +35,20 @@ const DEFAULT_CLIENTS: ClientRow[] = [
     credential: '11111111-2222-3333-4444-555555555555',
     method: '',
     network: 'tcp',
-    security: 'reality',
+    security: 'tls',
     sni: 'www.microsoft.com',
+    publicKey: '',
+    shortId: '',
+    fingerprint: 'chrome',
   },
 ];
-
-function toClient(r: ClientRow): SubClient {
-  const isUuid = r.protocol === 'vless' || r.protocol === 'vmess';
-  return {
-    protocol: r.protocol,
-    remark: r.remark,
-    address: r.address,
-    port: Number(r.port),
-    id: isUuid ? r.credential : undefined,
-    password: isUuid ? undefined : r.credential,
-    method: r.protocol === 'ss' ? r.method : undefined,
-    network: r.network,
-    security: r.security,
-    sni: r.sni || undefined,
-  };
-}
 
 export function SubscriptionBuilder() {
   const [scheme, setScheme] = useState<'http' | 'https'>('https');
   const [host, setHost] = useState('sub.example.com');
   const [port, setPort] = useState('2096');
-  const [subPath, setSubPath] = useState('/sub/');
-  const [jsonPath, setJsonPath] = useState('/json/');
+  const [subPath, setSubPath] = useState('/your-sub-path/');
+  const [jsonPath, setJsonPath] = useState('/your-json-path/');
   const [subId, setSubId] = useState('user-1');
   const [behindProxy, setBehindProxy] = useState(false);
   const [clients, setClients] = useState<ClientRow[]>(DEFAULT_CLIENTS);
@@ -79,16 +57,24 @@ export function SubscriptionBuilder() {
     setClients((prev) => prev.map((c, j) => (i === j ? { ...c, ...p } : c)));
   }
 
-  const urlInput: SubUrlInput = { scheme, host, port: Number(port), subPath, jsonPath, subId, behindProxy };
+  const urlInput: SubUrlInput = {
+    scheme,
+    host,
+    port: Number(port),
+    subPath,
+    jsonPath,
+    subId,
+    behindProxy,
+  };
   const urls = buildSubscriptionUrls(urlInput);
-  const subClients = clients.filter((c) => c.address.trim()).map(toClient);
+  const subClients = subscriptionClientsFromRows(clients);
 
   function reset() {
     setScheme('https');
     setHost('sub.example.com');
     setPort('2096');
-    setSubPath('/sub/');
-    setJsonPath('/json/');
+    setSubPath('/your-sub-path/');
+    setJsonPath('/your-json-path/');
     setSubId('user-1');
     setBehindProxy(false);
     setClients(DEFAULT_CLIENTS);
@@ -140,8 +126,11 @@ export function SubscriptionBuilder() {
                 credential: '',
                 method: '',
                 network: 'tcp',
-                security: 'reality',
+                security: 'tls',
                 sni: '',
+                publicKey: '',
+                shortId: '',
+                fingerprint: 'chrome',
               },
             ])
           }
@@ -159,16 +148,33 @@ export function SubscriptionBuilder() {
                 onChange={(v) => patch(i, { protocol: v as ClientProtocol })}
                 options={PROTOCOLS}
               />
-              <TextField label="Remark" value={c.remark} onChange={(v) => patch(i, { remark: v })} />
-              <TextField label="Address" value={c.address} onChange={(v) => patch(i, { address: v })} />
-              <TextField label="Port" value={c.port} onChange={(v) => patch(i, { port: v })} inputMode="numeric" />
+              <TextField
+                label="Remark"
+                value={c.remark}
+                onChange={(v) => patch(i, { remark: v })}
+              />
+              <TextField
+                label="Address"
+                value={c.address}
+                onChange={(v) => patch(i, { address: v })}
+              />
+              <TextField
+                label="Port"
+                value={c.port}
+                onChange={(v) => patch(i, { port: v })}
+                inputMode="numeric"
+              />
               <TextField
                 label={c.protocol === 'vless' || c.protocol === 'vmess' ? 'UUID (id)' : 'Password'}
                 value={c.credential}
                 onChange={(v) => patch(i, { credential: v })}
               />
               {c.protocol === 'ss' ? (
-                <TextField label="Method" value={c.method} onChange={(v) => patch(i, { method: v })} />
+                <TextField
+                  label="Method"
+                  value={c.method}
+                  onChange={(v) => patch(i, { method: v })}
+                />
               ) : null}
               <SelectField
                 label="Transport"
@@ -185,6 +191,28 @@ export function SubscriptionBuilder() {
               {c.security !== 'none' ? (
                 <TextField label="SNI" value={c.sni} onChange={(v) => patch(i, { sni: v })} />
               ) : null}
+              {usesRealityFields(c) ? (
+                <>
+                  <TextField
+                    label="Public key (pbk)"
+                    value={c.publicKey}
+                    onChange={(v) => patch(i, { publicKey: v })}
+                    hint="Enter the server's REALITY public key to include this client in the preview."
+                  />
+                  <TextField
+                    label="Short ID (sid)"
+                    value={c.shortId}
+                    onChange={(v) => patch(i, { shortId: v })}
+                    hint="Leave empty only if the server allows an empty short ID."
+                  />
+                  <TextField
+                    label="Fingerprint (fp)"
+                    value={c.fingerprint}
+                    onChange={(v) => patch(i, { fingerprint: v })}
+                    placeholder="chrome"
+                  />
+                </>
+              ) : null}
             </div>
             <div className="mt-2 flex justify-end">
               <button
@@ -200,9 +228,15 @@ export function SubscriptionBuilder() {
       </div>
 
       <div className="mt-4 grid grid-cols-1 gap-4">
-        <OutputBlock label="Subscription links (decoded body)" value={buildShareLinks(subClients).join('\n')} />
+        <OutputBlock
+          label="Subscription links (decoded body)"
+          value={buildShareLinks(subClients).join('\n')}
+        />
         <OutputBlock label="Base64 body" value={buildBase64Subscription(subClients)} />
-        <OutputBlock label="JSON subscription (preview)" value={buildJsonSubscription(subClients)} />
+        <OutputBlock
+          label="JSON subscription (preview)"
+          value={buildJsonSubscription(subClients)}
+        />
       </div>
     </ToolFrame>
   );

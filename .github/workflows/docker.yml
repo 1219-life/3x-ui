@@ -1,60 +1,103 @@
-name: Release 3X-UI for Docker
+name: Publish stable image to GHCR
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
 
 permissions:
   contents: read
   packages: write
 
-on:
-  workflow_dispatch:
-  push:
-    tags:
-      - "v*.*.*"
-
 jobs:
-  build:
+  publish:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/1219-life/3x-ui
+      TAG: ${{ inputs.tag }}
+      REVISION: ${{ inputs.ref }}
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: true
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: |
-            hsanaeii/3x-ui
-            ghcr.io/mhsanaei/3x-ui
-          tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=semver,pattern={{version}}
+      - name: Verify release identity
+        run: |
+          [[ "$GITHUB_REPOSITORY" == "1219-life/3x-ui" ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$TAG" == "v$(cat internal/config/version)" ]]
+          [[ "$REVISION" == "$(git rev-parse HEAD)" ]]
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Login to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
-
-      - name: Login to GHCR
-        uses: docker/login-action@v4
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
 
-      - name: Build and push Docker image
+      - name: Reuse an existing version only for the same commit
+        id: version
+        run: |
+          if docker buildx imagetools inspect --raw "$IMAGE:$TAG" > index.json 2> inspect.err; then
+            jq -e --arg sha "$REVISION" '.annotations["org.opencontainers.image.revision"] == $sha' index.json
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            cat inspect.err >&2
+            grep -Eiq ': not found|manifest unknown|404 Not Found' inspect.err || exit 1
+          fi
+
+      - uses: actions/download-artifact@v8
+        if: steps.version.outputs.exists != 'true'
+        with:
+          pattern: x-ui-linux-*
+          path: archives
+          merge-multiple: true
+
+      - name: Build from verified release archives
+        if: steps.version.outputs.exists != 'true'
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
+          file: .github/Dockerfile.release
           push: true
-          platforms: linux/amd64,linux/arm64/v8,linux/arm/v7,linux/arm/v6,linux/386
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6,linux/386
+          tags: ${{ env.IMAGE }}:${{ inputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.ref }}
+            org.opencontainers.image.version=${{ inputs.tag }}
+          annotations: |
+            index:org.opencontainers.image.revision=${{ inputs.ref }}
+            index:org.opencontainers.image.version=${{ inputs.tag }}
+
+      - name: Verify platforms and promote the same index to latest
+        env:
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect --raw "$IMAGE:$TAG" > index.json
+          jq -e --arg sha "$REVISION" --arg tag "$TAG" '
+            .annotations["org.opencontainers.image.revision"] == $sha and
+            .annotations["org.opencontainers.image.version"] == $tag and
+            ([.manifests[].platform | select(.os == "linux") |
+              if .architecture == "arm" then "arm" + .variant else .architecture end] |
+              sort == ["386", "amd64", "arm64", "armv6", "armv7"])
+          ' index.json
+          digest="sha256:$(sha256sum index.json | cut -d " " -f1)"
+          [[ -z "$BUILT_DIGEST" || "$digest" == "$BUILT_DIGEST" ]]
+          docker run --rm --network=none --entrypoint /app/x-ui "$IMAGE@$digest" -v |
+            grep -Fx "${TAG#v}"
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$digest"
+          docker buildx imagetools inspect --raw "$IMAGE:latest" > latest.json
+          cmp index.json latest.json
+          echo "Verified $IMAGE:$TAG and $IMAGE:latest at $digest" >> "$GITHUB_STEP_SUMMARY"

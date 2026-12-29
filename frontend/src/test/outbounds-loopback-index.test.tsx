@@ -29,16 +29,15 @@ describe('OutboundsTab hidden-loopback index mapping', () => {
           setTemplateSettings={vi.fn()}
           outboundsTraffic={[]}
           outboundTestStates={{}}
-          subscriptionTestStates={{}}
           testingAll={false}
           inboundTags={[]}
           isMobile={false}
           onResetTraffic={vi.fn()}
           onTest={onTest}
-          onTestSubscription={vi.fn()}
           onTestAll={vi.fn()}
           onShowWarp={vi.fn()}
           onShowNord={vi.fn()}
+          onShowPia={vi.fn()}
         />
       </QueryClientProvider>,
     );
@@ -47,11 +46,13 @@ describe('OutboundsTab hidden-loopback index mapping', () => {
     const tableRows = tbody?.querySelectorAll('tr.ant-table-row') ?? [];
     expect(tableRows.length).toBe(2);
 
-    const checkButton = tableRows[1].querySelector('button[aria-label="Check"]') as HTMLButtonElement;
+    const checkButton = tableRows[1].querySelector(
+      'button[aria-label="Check"]',
+    ) as HTMLButtonElement;
     fireEvent.click(checkButton);
 
     expect(onTest).toHaveBeenCalledTimes(1);
-    expect(onTest.mock.calls[0][0]).toBe(2);
+    expect(onTest.mock.calls[0][0]).toEqual({ tag: 'proxy-b', protocol: 'vmess' });
   });
 
   it('probes the real array index from the mobile card list as well', () => {
@@ -65,16 +66,15 @@ describe('OutboundsTab hidden-loopback index mapping', () => {
           setTemplateSettings={vi.fn()}
           outboundsTraffic={[]}
           outboundTestStates={{}}
-          subscriptionTestStates={{}}
           testingAll={false}
           inboundTags={[]}
           isMobile
           onResetTraffic={vi.fn()}
           onTest={onTest}
-          onTestSubscription={vi.fn()}
           onTestAll={vi.fn()}
           onShowWarp={vi.fn()}
           onShowNord={vi.fn()}
+          onShowPia={vi.fn()}
         />
       </QueryClientProvider>,
     );
@@ -86,6 +86,6 @@ describe('OutboundsTab hidden-loopback index mapping', () => {
     fireEvent.click(checkButton);
 
     expect(onTest).toHaveBeenCalledTimes(1);
-    expect(onTest.mock.calls[0][0]).toBe(2);
+    expect(onTest.mock.calls[0][0]).toEqual({ tag: 'proxy-b', protocol: 'vmess' });
   });
 });

@@ -1,9 +1,11 @@
 import type { Dispatch, SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { UseFormReturn } from 'react-hook-form';
+import { useWatch, type UseFormReturn } from 'react-hook-form';
 import type { MessageInstance } from 'antd/es/message/interface';
+import type { HookAPI as ModalHookAPI } from 'antd/es/modal/useModal';
 
 import { HttpUtil, RandomUtil } from '@/utils';
+import { mergeCertPins, useRemoteCertPin } from '@/hooks/useRemoteCertPin';
 import { createTlsSettingsWithDefaultCert } from '@/lib/xray/inbound-tls-defaults';
 import { RealityStreamSettingsSchema } from '@/schemas/protocols/security/reality';
 import type { InboundFormValues } from '@/schemas/forms/inbound-form';
@@ -13,6 +15,7 @@ interface UseSecurityActionsArgs {
   methods: UseFormReturn<InboundFormValues>;
   setSaving: Dispatch<SetStateAction<boolean>>;
   messageApi: MessageInstance;
+  modal: ModalHookAPI;
   /*
    * Node the inbound is deployed to (null = central panel). "Set Cert from
    * Panel" must read the node's own cert paths for a node-assigned inbound —
@@ -21,6 +24,8 @@ interface UseSecurityActionsArgs {
   nodeId: number | null;
   setScanResult: Dispatch<SetStateAction<RealityScanResult | null>>;
   setScanning: Dispatch<SetStateAction<boolean>>;
+  open?: boolean;
+  sessionKey?: number;
 }
 
 /*
@@ -29,7 +34,17 @@ interface UseSecurityActionsArgs {
  * writes the result back into the form. Lifted out of InboundFormModal so
  * the modal body stays focused on orchestration.
  */
-export function useSecurityActions({ methods, setSaving, messageApi, nodeId, setScanResult, setScanning }: UseSecurityActionsArgs) {
+export function useSecurityActions({
+  methods,
+  setSaving,
+  messageApi,
+  modal,
+  nodeId,
+  setScanResult,
+  setScanning,
+  open = true,
+  sessionKey = 0,
+}: UseSecurityActionsArgs) {
   const { t } = useTranslation();
   const setValue = methods.setValue as unknown as (name: string, value: unknown) => void;
   const getValues = methods.getValues as unknown as (name?: string) => unknown;
@@ -72,26 +87,47 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
     setValue('streamSettings.realitySettings.settings.mldsa65Verify', '');
   };
 
-  const applyRealityScanResult = (r: RealityScanResult) => {
+  /*
+   * replaceServerNames is for picking a target wholesale: keeping the previous
+   * target's SNI would leave a REALITY config that cannot work.
+   */
+  const applyRealityScanResult = (r: RealityScanResult, replaceServerNames = false) => {
     setScanResult(r);
     setValue('streamSettings.realitySettings.target', r.target);
-    if (r.serverNames?.length) {
+    /*
+     * Names off an untrusted chain are not usable as SNI; names off a trusted
+     * one are, even when the SNI sent did not match them, which is how a stale
+     * SNI recovers instead of failing every rescan.
+     */
+    if (replaceServerNames) {
+      setValue('streamSettings.realitySettings.serverNames', r.serverNames ?? []);
+    } else if ((r.certValid || r.certChainValid) && r.serverNames?.length) {
       setValue('streamSettings.realitySettings.serverNames', r.serverNames);
     }
   };
 
-  const scanRealityTarget = async () => {
-    const target = ((getValues('streamSettings.realitySettings.target') as string | undefined) ?? '').trim();
+  const scanRealityTarget = async (allowPrivate = false) => {
+    const target = (
+      (getValues('streamSettings.realitySettings.target') as string | undefined) ?? ''
+    ).trim();
     if (!target) {
       messageApi.warning(t('pages.inbounds.form.realityTargetRequired'));
       return;
     }
     const xver = Number(getValues('streamSettings.realitySettings.xver')) || 0;
+    /*
+     * Clients dial the target but send an SNI from serverNames, so the probe
+     * must too — a fronting proxy answers a bare target name with its default
+     * certificate, which then reads as an untrusted target.
+     */
+    const serverNames =
+      (getValues('streamSettings.realitySettings.serverNames') as string[] | undefined) ?? [];
+    const sni = (serverNames.find((n) => typeof n === 'string' && n.trim() !== '') ?? '').trim();
     setScanning(true);
     try {
       const msg = await HttpUtil.post<RealityScanResult>(
         '/panel/api/server/scanRealityTarget',
-        { target, xver },
+        { target, sni, xver, allowPrivate },
         { silent: true },
       );
       if (!msg?.success || !msg.obj) {
@@ -101,10 +137,28 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
       }
       const r = msg.obj;
       applyRealityScanResult(r);
-      if (r.feasible) {
-        messageApi.success(t('pages.inbounds.toasts.scanRealityTargetFeasible'));
-      } else {
+      /*
+       * The SSRF guard refuses a LAN/Docker target until the operator confirms
+       * it; the retry carries the opt-in for this one probe.
+       */
+      if (r.privateTarget && !allowPrivate) {
+        modal.confirm({
+          title: t('pages.inbounds.form.scanPrivateConfirmTitle'),
+          content: t('pages.inbounds.form.scanPrivateConfirmContent', {
+            target: r.target || target,
+          }),
+          okText: t('confirm'),
+          cancelText: t('cancel'),
+          onOk: () => scanRealityTarget(true),
+        });
+        return;
+      }
+      if (!r.feasible) {
         messageApi.warning(r.reason || t('pages.inbounds.toasts.scanRealityTargetNotFeasible'));
+      } else if (r.privateTarget) {
+        messageApi.warning(t('pages.inbounds.toasts.scanRealityTargetPrivate'));
+      } else {
+        messageApi.success(t('pages.inbounds.toasts.scanRealityTargetFeasible'));
       }
     } finally {
       setScanning(false);
@@ -125,17 +179,11 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
   };
 
   const randomizeShortIds = () => {
-    setValue(
-      'streamSettings.realitySettings.shortIds',
-      RandomUtil.randomShortIds().split(',').map((s) => s.trim()).filter(Boolean),
-    );
+    setValue('streamSettings.realitySettings.shortIds', RandomUtil.randomShortIds());
   };
 
   const randomizeSpiderX = () => {
-    setValue(
-      'streamSettings.realitySettings.settings.spiderX',
-      `/${RandomUtil.randomSeq(15)}`,
-    );
+    setValue('streamSettings.realitySettings.settings.spiderX', `/${RandomUtil.randomSeq(15)}`);
   };
 
   const getNewEchCert = async () => {
@@ -158,6 +206,61 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
     setValue('streamSettings.tlsSettings.settings.echConfigList', '');
   };
 
+  const watchedProtocol = useWatch({ control: methods.control, name: 'protocol' }) as
+    | string
+    | undefined;
+  const watchedPort = useWatch({ control: methods.control, name: 'port' }) as
+    | number
+    | string
+    | undefined;
+  const watchedNetwork = useWatch({
+    control: methods.control,
+    name: 'streamSettings.network' as never,
+  }) as string | undefined;
+  const watchedSecurity = useWatch({
+    control: methods.control,
+    name: 'streamSettings.security' as never,
+  }) as string | undefined;
+  const watchedServerName = useWatch({
+    control: methods.control,
+    name: 'streamSettings.tlsSettings.serverName' as never,
+  }) as string | undefined;
+  const certPinScopeKey = JSON.stringify([
+    sessionKey,
+    watchedProtocol ?? '',
+    Number(watchedPort) || 0,
+    watchedNetwork ?? '',
+    watchedSecurity ?? '',
+    String(watchedServerName ?? '').trim(),
+  ]);
+  const fetchRemoteCertPins = useRemoteCertPin({
+    messageApi,
+    modal,
+    setLoading: setSaving,
+    scopeKey: certPinScopeKey,
+    getScopeKey: () =>
+      JSON.stringify([
+        sessionKey,
+        String(getValues('protocol') ?? ''),
+        Number(getValues('port')) || 0,
+        String(getValues('streamSettings.network') ?? ''),
+        String(getValues('streamSettings.security') ?? ''),
+        String(getValues('streamSettings.tlsSettings.serverName') ?? '').trim(),
+      ]),
+    active: open,
+  });
+
+  const mergeIntoPinnedPeerCerts = (hashes: string[]) => {
+    const current =
+      (getValues('streamSettings.tlsSettings.settings.pinnedPeerCertSha256') as
+        | string[]
+        | undefined) ?? [];
+    setValue(
+      'streamSettings.tlsSettings.settings.pinnedPeerCertSha256',
+      mergeCertPins(current, hashes),
+    );
+  };
+
   /*
    * Fill the pinned-cert field from the inbound's own certificate: read the
    * first configured cert (file path or inline content) and ask the server for
@@ -170,7 +273,9 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
     }>;
     const first = certs[0];
     const certFile = first?.certificateFile?.trim() ?? '';
-    const certContent = Array.isArray(first?.certificate) ? first.certificate.join('\n').trim() : '';
+    const certContent = Array.isArray(first?.certificate)
+      ? first.certificate.join('\n').trim()
+      : '';
     if (!certFile && !certContent) {
       messageApi.warning(t('pages.inbounds.setDefaultCertEmpty'));
       return;
@@ -183,12 +288,7 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
         return;
       }
       const hashes = (msg.obj as string[] | undefined) ?? [];
-      if (hashes.length === 0) return;
-      const current = (getValues(
-        'streamSettings.tlsSettings.settings.pinnedPeerCertSha256',
-      ) as string[] | undefined) ?? [];
-      const merged = Array.from(new Set([...current, ...hashes]));
-      setValue('streamSettings.tlsSettings.settings.pinnedPeerCertSha256', merged);
+      if (hashes.length > 0) mergeIntoPinnedPeerCerts(hashes);
     } finally {
       setSaving(false);
     }
@@ -200,7 +300,9 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
    * hold the cert file (a CDN front / external endpoint).
    */
   const pinFromRemote = async () => {
-    const server = ((getValues('streamSettings.tlsSettings.serverName') as string | undefined) ?? '').trim();
+    const server = (
+      (getValues('streamSettings.tlsSettings.serverName') as string | undefined) ?? ''
+    ).trim();
     if (!server) {
       messageApi.warning(t('pages.inbounds.form.pinFromRemoteNoSni'));
       return;
@@ -212,23 +314,7 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
      */
     const port = getValues('port') as number | undefined;
     const target = /:\d+$/.test(server) || !port ? server : `${server}:${port}`;
-    setSaving(true);
-    try {
-      const msg = await HttpUtil.post('/panel/api/server/getRemoteCertHash', { server: target });
-      if (!msg?.success) {
-        messageApi.warning(msg?.msg || t('pages.inbounds.form.pinFromRemoteFailed'));
-        return;
-      }
-      const hashes = (msg.obj as string[] | undefined) ?? [];
-      if (hashes.length === 0) return;
-      const current = (getValues(
-        'streamSettings.tlsSettings.settings.pinnedPeerCertSha256',
-      ) as string[] | undefined) ?? [];
-      const merged = Array.from(new Set([...current, ...hashes]));
-      setValue('streamSettings.tlsSettings.settings.pinnedPeerCertSha256', merged);
-    } finally {
-      setSaving(false);
-    }
+    await fetchRemoteCertPins({ server: target }, mergeIntoPinnedPeerCerts);
   };
 
   const setCertFromPanel = async (certName: number) => {
@@ -238,9 +324,10 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
        * Node-assigned inbounds run on the node, so their cert files must be the
        * node's own paths (fetched through the central panel), not this panel's.
        */
-      const msg = typeof nodeId === 'number'
-        ? await HttpUtil.get(`/panel/api/nodes/webCert/${nodeId}`, undefined, { silent: true })
-        : await HttpUtil.post('/panel/api/setting/all', undefined, { silent: true });
+      const msg =
+        typeof nodeId === 'number'
+          ? await HttpUtil.get(`/panel/api/nodes/webCert/${nodeId}`, undefined, { silent: true })
+          : await HttpUtil.post('/panel/api/setting/all', undefined, { silent: true });
       if (!msg?.success) {
         messageApi.warning(msg?.msg || t('pages.inbounds.setDefaultCertEmpty'));
         return;
@@ -254,24 +341,15 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
         `streamSettings.tlsSettings.certificates.${certName}.certificateFile`,
         obj.webCertFile ?? '',
       );
-      setValue(
-        `streamSettings.tlsSettings.certificates.${certName}.keyFile`,
-        obj.webKeyFile ?? '',
-      );
+      setValue(`streamSettings.tlsSettings.certificates.${certName}.keyFile`, obj.webKeyFile ?? '');
     } finally {
       setSaving(false);
     }
   };
 
   const clearCertFiles = (certName: number) => {
-    setValue(
-      `streamSettings.tlsSettings.certificates.${certName}.certificateFile`,
-      '',
-    );
-    setValue(
-      `streamSettings.tlsSettings.certificates.${certName}.keyFile`,
-      '',
-    );
+    setValue(`streamSettings.tlsSettings.certificates.${certName}.certificateFile`, '');
+    setValue(`streamSettings.tlsSettings.certificates.${certName}.keyFile`, '');
   };
 
   const onSecurityChange = async (next: string) => {
@@ -281,13 +359,14 @@ export function useSecurityActions({ methods, setSaving, messageApi, nodeId, set
     delete cleaned.tlsSettings;
     delete cleaned.realitySettings;
     if (next === 'tls') {
-      cleaned.tlsSettings = createTlsSettingsWithDefaultCert();
+      const network = (current.network as string | undefined) ?? '';
+      cleaned.tlsSettings = createTlsSettingsWithDefaultCert(network);
     }
     if (next === 'reality') {
       const reality = RealityStreamSettingsSchema.parse({}) as Record<string, unknown>;
       reality.target = '';
       reality.serverNames = [];
-      reality.shortIds = RandomUtil.randomShortIds().split(',').map((s) => s.trim()).filter(Boolean);
+      reality.shortIds = RandomUtil.randomShortIds();
       cleaned.realitySettings = reality;
     }
     setValue('streamSettings', cleaned);

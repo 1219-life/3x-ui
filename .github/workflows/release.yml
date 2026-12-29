@@ -1,65 +1,75 @@
-name: Release 3X-UI
+name: Build stable 3X-UI packages
 
 on:
-  workflow_dispatch:
-  push:
-    branches:
-      - "**"
-    tags:
-      - "v*.*.*"
-    paths:
-      - "**.go"
-      - "go.mod"
-      - "go.sum"
-      - "**.sh"
-      - "frontend/**"
-      - "x-ui.service.debian"
-      - "x-ui.service.arch"
-      - "x-ui.service.rhel"
-      - ".github/workflows/release.yml"
-  pull_request:
-    paths:
-      - "**.go"
-      - "go.mod"
-      - "go.sum"
-      - "**.sh"
-      - "frontend/**"
-      - "x-ui.service.debian"
-      - "x-ui.service.arch"
-      - "x-ui.service.rhel"
-      - ".github/workflows/release.yml"
+  workflow_call:
+    inputs:
+      ref:
+        description: Full commit SHA of the synchronized release in this repository
+        type: string
+        required: true
+      tag:
+        description: Stable upstream release tag (e.g. v3.13.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    permissions:
-      contents: write
-    strategy:
-      # One platform hitting a transient outage must not cancel the other six.
-      fail-fast: false
-      matrix:
-        platform:
-          - amd64
-          - arm64
-          - armv7
-          - armv6
-          - 386
-          - armv5
-          - s390x
+  prepare:
+    name: Build frontend and test panel
     runs-on: ubuntu-latest
+    outputs:
+      digests: ${{ steps.upstream.outputs.digests }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - name: Require a pinned release commit and a stable tag
+        env:
+          RELEASE_SHA: ${{ inputs.ref }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$RELEASE_SHA" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo "::error::ref must be a full 40-character commit SHA"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must be a stable version such as v3.13.0"
+            exit 1
+          fi
 
-      - name: Setup Go
+      # Resolve every checksum once before checking out or running any source.
+      - name: Read the stable upstream release digests
+        id: upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          digests=$(gh api "repos/MHSanaei/3x-ui/releases/tags/$RELEASE_TAG" |
+            jq -ce --arg tag "$RELEASE_TAG" '
+              select(.tag_name == $tag and .draft == false and .prerelease == false)
+              | [.assets[] | select(.state == "uploaded") | {key: .name, value: .digest}]
+              | from_entries')
+          echo "digests=$digests" >> "$GITHUB_OUTPUT"
+
+      - &checkout
+        name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Match the panel version to its runtime dependencies
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: test "v$(tr -d '[:space:]' < internal/config/version)" = "$RELEASE_TAG"
+
+      - &setup-go
+        name: Setup Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           check-latest: true
 
-      # Frontend dist must be built BEFORE go build — Go's //go:embed
-      # all:dist directive in internal/web/web.go requires internal/web/dist/ to exist
-      # at compile time. internal/web/dist/ is .gitignored, so on a fresh CI
-      # checkout it doesn't exist until vite emits it.
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -70,13 +80,54 @@ jobs:
       - name: Build frontend bundle
         run: |
           npm ci
+          npm run test -- src/test/panel-update-modal.test.tsx
           npm run build
         working-directory: frontend
+
+      - name: Test panel on the native Linux runner
+        run: go test ./internal/web/service/panel
+
+      # All targets embed the same Vite output via //go:embed all:dist.
+      - name: Share frontend bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-dist
+          path: internal/web/dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    needs: prepare
+    strategy:
+      # One platform hitting a transient outage must not cancel the other six.
+      fail-fast: false
+      matrix:
+        platform:
+          - amd64
+          - arm64
+          - armv7
+          - armv6
+          - "386"
+          - armv5
+          - s390x
+    runs-on: ubuntu-latest
+    env:
+      TARGET: linux-${{ matrix.platform }}
+      ASSET: x-ui-linux-${{ matrix.platform }}.tar.gz
+    steps:
+      - *checkout
+      - *setup-go
+      - &download-frontend
+        name: Download frontend bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist
+          path: internal/web/dist/
 
       - name: Build 3X-UI
         run: |
           CURL_RETRY="--retry 5 --retry-all-errors --retry-delay 3"
-          fetch() { wget -q --tries=5 --waitretry=10 --retry-on-http-error=429,500,502,503 "$@"; }
           export CGO_ENABLED=1
           export GOOS=linux
           export GOARCH=${{ matrix.platform }}
@@ -103,153 +154,118 @@ jobs:
           export CC=$(realpath "$(find "$TOOLCHAIN_DIR/bin" -name '*-gcc.br_real' -type f -executable | head -n1)")
           [ -z "$CC" ] && { echo "No gcc.br_real found in $TOOLCHAIN_DIR/bin" >&2; exit 1; }
           cd -
-          # Stamp the commit into per-commit (dev channel) builds only; tagged
-          # stable releases stay unstamped so config.IsDevBuild() returns false.
           LDFLAGS="-w -s -linkmode external -extldflags '-static'"
-          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
-            LDFLAGS="$LDFLAGS -X github.com/mhsanaei/3x-ui/v3/internal/config.buildCommit=${GITHUB_SHA::8} -X github.com/mhsanaei/3x-ui/v3/internal/config.buildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          fi
-          go build -ldflags "$LDFLAGS" -o xui-release -v main.go
+          go build -buildvcs=true -ldflags "$LDFLAGS" -o xui-release -v .
           file xui-release
           ldd xui-release || echo "Static binary confirmed"
 
           mkdir x-ui
-          cp xui-release x-ui/
-          cp x-ui.service.debian x-ui/
-          cp x-ui.service.arch x-ui/
-          cp x-ui.service.rhel x-ui/
-          cp x-ui.sh x-ui/
-          mv x-ui/xui-release x-ui/x-ui
-          mkdir x-ui/bin
-          cd x-ui/bin
+          cp xui-release x-ui/x-ui
+          cp x-ui.service.debian x-ui.service.arch x-ui.service.rhel x-ui.sh x-ui/
 
-          # Download dependencies
-          Xray_URL="https://github.com/XTLS/Xray-core/releases/download/v26.7.11/"
-          if [ "${{ matrix.platform }}" == "amd64" ]; then
-            fetch ${Xray_URL}Xray-linux-64.zip
-            unzip Xray-linux-64.zip
-            rm -f Xray-linux-64.zip
-          elif [ "${{ matrix.platform }}" == "arm64" ]; then
-            fetch ${Xray_URL}Xray-linux-arm64-v8a.zip
-            unzip Xray-linux-arm64-v8a.zip
-            rm -f Xray-linux-arm64-v8a.zip
-          elif [ "${{ matrix.platform }}" == "armv7" ]; then
-            fetch ${Xray_URL}Xray-linux-arm32-v7a.zip
-            unzip Xray-linux-arm32-v7a.zip
-            rm -f Xray-linux-arm32-v7a.zip
-          elif [ "${{ matrix.platform }}" == "armv6" ]; then
-            fetch ${Xray_URL}Xray-linux-arm32-v6.zip
-            unzip Xray-linux-arm32-v6.zip
-            rm -f Xray-linux-arm32-v6.zip
-          elif [ "${{ matrix.platform }}" == "386" ]; then
-            fetch ${Xray_URL}Xray-linux-32.zip
-            unzip Xray-linux-32.zip
-            rm -f Xray-linux-32.zip
-          elif [ "${{ matrix.platform }}" == "armv5" ]; then
-            fetch ${Xray_URL}Xray-linux-arm32-v5.zip
-            unzip Xray-linux-arm32-v5.zip
-            rm -f Xray-linux-arm32-v5.zip
-          elif [ "${{ matrix.platform }}" == "s390x" ]; then
-            fetch ${Xray_URL}Xray-linux-s390x.zip
-            unzip Xray-linux-s390x.zip
-            rm -f Xray-linux-s390x.zip
+      - &runtime-dependencies
+        name: Verify and extract the matching upstream runtime
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_SHA: ${{ inputs.ref }}
+          DIGEST: ${{ fromJSON(needs.prepare.outputs.digests)[env.ASSET] }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::No SHA-256 digest for $ASSET in $RELEASE_TAG"
+            exit 1
           fi
-          rm -f geoip.dat geosite.dat
-          fetch https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
-          fetch https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
-          fetch -O geoip_IR.dat https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat
-          fetch -O geosite_IR.dat https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat
-          fetch -O geoip_RU.dat https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat
-          fetch -O geosite_RU.dat https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat
-          mv xray xray-linux-${{ matrix.platform }}
-          # mtg-multi (MTProto sidecar) ships prebuilt release binaries whose
-          # platform labels match our matrix, so download and unpack the matching
-          # archive. Only the platforms the fork publishes are packaged — the tag
-          # lookup lives inside that branch so unpackaged platforms (s390x) never
-          # depend on it. The tag comes from the release-page redirect on
-          # github.com — the host the downloads need anyway — because api.github.com
-          # has 503'd whole release runs while asset downloads kept working.
-          case "${{ matrix.platform }}" in
-            amd64|arm64|armv7|armv6|386)
-              MTG_MULTI_VER=$(curl -sf $CURL_RETRY -o /dev/null -w '%{redirect_url}' "https://github.com/mhsanaei/mtg-multi/releases/latest" | sed -n 's#.*/releases/tag/##p')
-              if [ -z "$MTG_MULTI_VER" ]; then echo "could not resolve the latest mtg-multi release tag"; exit 1; fi
-              MTG_PKG="mtg-multi-${MTG_MULTI_VER#v}-linux-${{ matrix.platform }}"
-              curl -sfLRO $CURL_RETRY "https://github.com/mhsanaei/mtg-multi/releases/download/${MTG_MULTI_VER}/${MTG_PKG}.tar.gz"
-              tar -xzf "${MTG_PKG}.tar.gz"
-              mv "${MTG_PKG}/mtg-multi" "mtg-linux-${{ matrix.platform }}"
-              rm -rf "${MTG_PKG}" "${MTG_PKG}.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+            -o "upstream-$ASSET" "https://github.com/MHSanaei/3x-ui/releases/download/$RELEASE_TAG/$ASSET"
+          printf '%s  %s\n' "${DIGEST#sha256:}" "upstream-$ASSET" | sha256sum --check -
+
+          # Only reuse bin/. The panel, service files and scripts come from our checkout.
+          os=${TARGET%-*}
+          platform=${TARGET#*-}
+          staging=$(mktemp -d)
+          case "$os" in
+            linux)
+              panel=x-ui/x-ui
+              suffix=''
+              tar -xzf "upstream-$ASSET" -C "$staging" x-ui/bin
+              cmp x-ui.sh x-ui/x-ui.sh
               ;;
+            windows)
+              panel=x-ui/3x-ui.exe
+              suffix=.exe
+              unzip -q "upstream-$ASSET" 'x-ui/bin/*' -d "$staging"
+              test -s "$staging/x-ui/bin/wintun.dll"
+              ;;
+            *) exit 1 ;;
           esac
-          cd ../..
+          test -d "$staging/x-ui/bin"
+          test ! -L "$staging/x-ui/bin"
+          test -z "$(find "$staging/x-ui/bin" -mindepth 1 ! -type f -print -quit)"
+          mv "$staging/x-ui/bin" x-ui/bin
+          test -s x-ui/bin/geoip.dat
+          test -s x-ui/bin/geosite.dat
+          cmp "xui-release$suffix" "$panel"
+
+          # Read Go metadata without executing the foreign or cross-compiled binaries.
+          binaries=("$panel" "x-ui/bin/xray-$TARGET$suffix")
+          case "$platform" in
+            armv5|s390x) ;; # These upstream packages do not ship mtg.
+            *) binaries+=("x-ui/bin/mtg-$TARGET$suffix") ;;
+          esac
+          for binary in "${binaries[@]}"; do
+            echo "Checking $binary for $TARGET"
+            test -s "$binary"
+            if [[ "$os" == linux ]]; then test -x "$binary"; fi
+            metadata=$(go version -m "$binary" | tr -d '\r')
+            grep -q "GOOS=$os$" <<< "$metadata"
+            if [[ "$binary" == "$panel" ]]; then
+              grep -iq "vcs\.revision=$RELEASE_SHA$" <<< "$metadata"
+            fi
+            if [[ "$platform" == armv* ]]; then
+              grep -q 'GOARCH=arm$' <<< "$metadata"
+              grep -Eq "GOARM=${platform#armv}(,|$)" <<< "$metadata"
+            else
+              grep -q "GOARCH=$platform$" <<< "$metadata"
+            fi
+          done
 
       - name: Package
-        run: tar -zcvf x-ui-linux-${{ matrix.platform }}.tar.gz x-ui
+        run: |
+          tar -zcvf x-ui-linux-${{ matrix.platform }}.tar.gz x-ui
+          sha256sum x-ui-linux-${{ matrix.platform }}.tar.gz > x-ui-linux-${{ matrix.platform }}.tar.gz.sha256
 
       - name: Upload files to Artifacts
         uses: actions/upload-artifact@v7
         with:
           name: x-ui-linux-${{ matrix.platform }}
-          path: ./x-ui-linux-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          path: |
+            ./x-ui-linux-${{ matrix.platform }}.tar.gz
+            ./x-ui-linux-${{ matrix.platform }}.tar.gz.sha256
 
-      - name: Upload files to GH release
-        uses: svenstaro/upload-release-action@v2
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.ref_name }}
-          file: x-ui-linux-${{ matrix.platform }}.tar.gz
-          asset_name: x-ui-linux-${{ matrix.platform }}.tar.gz
-          overwrite: true
-          prerelease: true
-
-  # =================================
-  #  Windows Build
-  # =================================
   build-windows:
     name: Build for Windows
-    permissions:
-      contents: write
-    strategy:
-      matrix:
-        platform:
-          - amd64
+    needs: prepare
     runs-on: windows-latest
+    env:
+      TARGET: windows-amd64
+      ASSET: x-ui-windows-amd64.zip
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          check-latest: true
-
-      # Frontend dist must be built BEFORE go build — see comment on the
-      # Linux job above. This step is identical except npm runs on the
-      # Windows runner here.
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: 'npm'
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Build frontend bundle
-        shell: pwsh
-        run: |
-          npm ci
-          npm run build
-        working-directory: frontend
+      - *checkout
+      - *setup-go
+      - *download-frontend
 
       - name: Install MSYS2
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-sqlite3
-            mingw-w64-x86_64-pkg-config
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-pkg-config
 
       - name: Build 3X-UI for Windows (CGO)
         shell: msys2 {0}
@@ -265,136 +281,34 @@ jobs:
           go version
           gcc --version
 
-          # Stamp the commit into per-commit (dev channel) builds only.
-          LDFLAGS="-w -s"
-          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
-            LDFLAGS="$LDFLAGS -X github.com/mhsanaei/3x-ui/v3/internal/config.buildCommit=${GITHUB_SHA:0:8} -X github.com/mhsanaei/3x-ui/v3/internal/config.buildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          fi
-          go build -ldflags "$LDFLAGS" -o xui-release.exe -v main.go
+          # Version info + manifest resource: a bare stripped Go exe scores high on AV heuristics.
+          PANEL_VERSION=$(tr -d '[:space:]' < internal/config/version)
+          go run github.com/tc-hib/go-winres@v0.3.3 make --arch amd64 \
+            --product-version "$PANEL_VERSION" --file-version "$PANEL_VERSION"
 
-      - name: Copy and download resources
+          go build -buildvcs=true -ldflags "-w -s" -o xui-release.exe -v .
+
+      - name: Copy the locally built panel and Windows resources
         shell: pwsh
         run: |
-          $retry = @{ MaximumRetryCount = 5; RetryIntervalSec = 10 }
           mkdir x-ui
-          Copy-Item xui-release.exe x-ui\x-ui.exe
-          mkdir x-ui\bin
-          cd x-ui\bin
+          Copy-Item xui-release.exe x-ui\3x-ui.exe
+          Copy-Item -Path .\windows_files\* -Destination .\x-ui -Recurse
 
-          # Download Xray for Windows
-          $Xray_URL = "https://github.com/XTLS/Xray-core/releases/download/v26.7.11/"
-          Invoke-WebRequest @retry -Uri "${Xray_URL}Xray-windows-64.zip" -OutFile "Xray-windows-64.zip"
-          Expand-Archive -Path "Xray-windows-64.zip" -DestinationPath .
-          Remove-Item "Xray-windows-64.zip"
-          Remove-Item geoip.dat, geosite.dat -ErrorAction SilentlyContinue
-          Invoke-WebRequest @retry -Uri "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat" -OutFile "geoip.dat"
-          Invoke-WebRequest @retry -Uri "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat" -OutFile "geosite.dat"
-          Invoke-WebRequest @retry -Uri "https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat" -OutFile "geoip_IR.dat"
-          Invoke-WebRequest @retry -Uri "https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat" -OutFile "geosite_IR.dat"
-          Invoke-WebRequest @retry -Uri "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat" -OutFile "geoip_RU.dat"
-          Invoke-WebRequest @retry -Uri "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat" -OutFile "geosite_RU.dat"
-          Rename-Item xray.exe xray-windows-amd64.exe
-
-          # mtg-multi (MTProto sidecar) publishes a prebuilt Windows binary, so
-          # download and unpack it instead of compiling. The tag comes from the
-          # release-page redirect on github.com — not api.github.com, whose
-          # outages have failed release runs while asset downloads kept working.
-          $MTG_MULTI_VER = (curl.exe -sf --retry 5 --retry-all-errors --retry-delay 3 -o NUL -w '%{redirect_url}' "https://github.com/mhsanaei/mtg-multi/releases/latest") -replace '^.*/releases/tag/', ''
-          if (-not $MTG_MULTI_VER -or $MTG_MULTI_VER -notmatch '^v[\d.]+$') { throw "could not resolve the latest mtg-multi release tag" }
-          $MTG_PKG = "mtg-multi-$($MTG_MULTI_VER.TrimStart('v'))-windows-amd64"
-          curl.exe -sfLRO --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/mhsanaei/mtg-multi/releases/download/$MTG_MULTI_VER/$MTG_PKG.zip"
-          Expand-Archive -Path "$MTG_PKG.zip" -DestinationPath "mtg-tmp" -Force
-          Move-Item "mtg-tmp/$MTG_PKG/mtg-multi.exe" "mtg-windows-amd64.exe"
-          Remove-Item -Recurse -Force "mtg-tmp", "$MTG_PKG.zip"
-
-          cd ..
-          Copy-Item -Path ..\windows_files\* -Destination . -Recurse
-          cd ..
+      - *runtime-dependencies
 
       - name: Package to Zip
         shell: pwsh
         run: |
           Compress-Archive -Path .\x-ui -DestinationPath "x-ui-windows-amd64.zip"
+          $hash = (Get-FileHash x-ui-windows-amd64.zip -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD\x-ui-windows-amd64.zip.sha256", "$hash  x-ui-windows-amd64.zip`n")
 
       - name: Upload files to Artifacts
         uses: actions/upload-artifact@v7
         with:
           name: x-ui-windows-amd64
-          path: ./x-ui-windows-amd64.zip
-
-      - name: Upload files to GH release
-        uses: svenstaro/upload-release-action@v2
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.ref_name }}
-          file: x-ui-windows-amd64.zip
-          asset_name: x-ui-windows-amd64.zip
-          overwrite: true
-          prerelease: true
-
-  # =================================
-  #  Rolling dev channel (per-commit)
-  # =================================
-  # Publishes/overwrites the build artifacts to a single fixed-tag pre-release
-  # `dev-latest`, force-moved to the new commit on every push to main. The panel's
-  # "Dev" update channel installs from this tag. `--latest=false` is load-bearing:
-  # it keeps releases/latest pointing at the real stable tag, so the stable
-  # channel is unaffected.
-  publish-dev:
-    name: Publish rolling dev release
-    needs: [build, build-windows]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    # Serialize racing pushes; never cancel an in-flight upload, or the dev
-    # release could be left with a partial asset set.
-    concurrency:
-      group: dev-release
-      cancel-in-progress: false
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: dev-artifacts
-          merge-multiple: true
-
-      - name: Publish dev-latest pre-release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COMMIT: ${{ github.sha }}
-        run: |
-          set -e
-          retry() {
-            for i in 1 2 3 4 5; do
-              "$@" && return 0
-              echo "attempt $i failed: ${*:1:3}" >&2
-              sleep $((i * 5))
-            done
-            return 1
-          }
-          short="${COMMIT::8}"
-          notes="Rolling development build — installs via the panel's Dev update channel.
-
-          commit=${COMMIT}
-          built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-          Automated per-commit build from main. Not a stable release."
-
-          # Force-move the dev-latest tag to this commit so the release tracks it.
-          git tag -f dev-latest "${COMMIT}"
-          retry git push -f origin refs/tags/dev-latest
-
-          # The release exists on every run but the first; edit-first avoids an
-          # existence probe that can 503 and mis-route into create (422).
-          if ! retry gh release edit dev-latest --prerelease --latest=false \
-              --title "Dev build ${short}" --notes "${notes}"; then
-            retry gh release create dev-latest --prerelease --latest=false \
-              --target "${COMMIT}" --title "Dev build ${short}" --notes "${notes}"
-          fi
-
-          retry gh release upload dev-latest dev-artifacts/*.tar.gz dev-artifacts/*.zip --clobber
+          if-no-files-found: error
+          path: |
+            ./x-ui-windows-amd64.zip
+            ./x-ui-windows-amd64.zip.sha256

@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"strings"
 )
 
 var routingMatcherKeys = []string{
@@ -142,7 +143,7 @@ func replaceInboundTagInOutbounds(outbounds []any, oldTag, newTag string) bool {
 			continue
 		}
 		proto, _ := out["protocol"].(string)
-		if proto != "loopback" {
+		if !strings.EqualFold(proto, "loopback") {
 			continue
 		}
 		settings, ok := out["settings"].(map[string]any)
@@ -167,7 +168,7 @@ func removeInboundTagFromOutbounds(outbounds []any, deletedTag string) bool {
 			continue
 		}
 		proto, _ := out["protocol"].(string)
-		if proto != "loopback" {
+		if !strings.EqualFold(proto, "loopback") {
 			continue
 		}
 		settings, ok := out["settings"].(map[string]any)
@@ -236,6 +237,44 @@ func setRoutingRulesInCfg(cfg map[string]any, rules []map[string]any) {
 func outboundsFromCfg(cfg map[string]any) []any {
 	outbounds, _ := cfg["outbounds"].([]any)
 	return outbounds
+}
+
+// inboundTagRefCounts counts routing rules and loopback outbounds that would be
+// rewritten by a rename. Rules are counted once even when they list the tag twice.
+func inboundTagRefCounts(raw string, tag string) (routingRefs int, loopbackRefs int, err error) {
+	if tag == "" {
+		return 0, 0, nil
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(UnwrapXrayTemplateConfig(raw)), &cfg); err != nil {
+		return 0, 0, err
+	}
+	for _, rule := range routingRulesFromCfg(cfg) {
+		for _, candidate := range readInboundTags(rule["inboundTag"]) {
+			if candidate == tag {
+				routingRefs++
+				break
+			}
+		}
+	}
+	for _, outIface := range outboundsFromCfg(cfg) {
+		out, ok := outIface.(map[string]any)
+		if !ok {
+			continue
+		}
+		proto, _ := out["protocol"].(string)
+		if !strings.EqualFold(proto, "loopback") {
+			continue
+		}
+		settings, ok := out["settings"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if candidate, _ := settings["inboundTag"].(string); candidate == tag {
+			loopbackRefs++
+		}
+	}
+	return routingRefs, loopbackRefs, nil
 }
 
 // PropagateInboundTagRename rewrites routing rules and loopback outbound

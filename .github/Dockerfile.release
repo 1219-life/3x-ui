@@ -1,0 +1,41 @@
+# Use the exact binaries built for GitHub Release. Only the runtime package
+# installation needs emulation; archive verification runs on the build host.
+FROM --platform=$BUILDPLATFORM alpine AS archive
+ARG TARGETARCH
+ARG TARGETVARIANT
+RUN --mount=type=bind,source=archives,target=/archives \
+    set -eu; \
+    platform="$TARGETARCH"; \
+    if [ "$TARGETARCH" = arm ]; then platform="arm$TARGETVARIANT"; fi; \
+    cd /archives; \
+    file="x-ui-linux-$platform.tar.gz"; \
+    sha256sum -c "$file.sha256"; \
+    tar -xzf "$file" -C / x-ui/x-ui x-ui/bin; \
+    cd /x-ui/bin; \
+    chmod +x ../x-ui "xray-linux-$platform" "mtg-linux-$platform"; \
+    if [ "$TARGETARCH" = arm ]; then \
+      mv "xray-linux-$platform" xray-linux-arm32; \
+      mv "mtg-linux-$platform" mtg-linux-arm; \
+    fi
+
+FROM alpine
+ENV TZ=Asia/Tehran
+WORKDIR /app
+RUN apk add --no-cache ca-certificates tzdata fail2ban bash curl openssl \
+  && rm -f /etc/fail2ban/jail.d/alpine-ssh.conf \
+  && cp /etc/fail2ban/jail.conf /etc/fail2ban/jail.local \
+  && sed -i "s/^\[ssh\]$/&\nenabled = false/" /etc/fail2ban/jail.local \
+  && sed -i "s/^\[sshd\]$/&\nenabled = false/" /etc/fail2ban/jail.local \
+  && sed -i "s/#allowipv6 = auto/allowipv6 = auto/g" /etc/fail2ban/fail2ban.conf
+
+COPY --from=archive /x-ui/ /app/
+COPY --chmod=755 DockerEntrypoint.sh /app/
+COPY --chmod=755 x-ui.sh /usr/bin/x-ui
+COPY internal/web/translation /app/internal/web/translation
+
+ENV XUI_IN_DOCKER="true" XUI_MAIN_FOLDER="/app" XUI_ENABLE_FAIL2BAN="true" \
+    XUI_DB_TYPE="" XUI_DB_DSN=""
+EXPOSE 2053
+VOLUME [ "/etc/x-ui" ]
+CMD [ "./x-ui" ]
+ENTRYPOINT [ "/app/DockerEntrypoint.sh" ]

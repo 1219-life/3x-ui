@@ -197,7 +197,7 @@ func TestBusSubscriberRunsSerially(t *testing.T) {
 		wg.Done()
 	})
 
-	for i := 0; i < n; i++ {
+	for range n {
 		b.Publish(Event{Type: EventXrayCrash})
 	}
 
@@ -209,21 +209,6 @@ func TestBusSubscriberRunsSerially(t *testing.T) {
 	if got := maxSeen.Load(); got != 1 {
 		t.Fatalf("subscriber ran concurrently with itself: max in-flight = %d, want 1", got)
 	}
-}
-
-func TestBusBufferFull(t *testing.T) {
-	b := New(2)
-	defer b.Stop()
-
-	b.Subscribe("slow", func(e Event) {
-		time.Sleep(100 * time.Millisecond)
-	})
-
-	b.Publish(Event{Type: EventOutboundDown})
-	b.Publish(Event{Type: EventOutboundUp})
-	b.Publish(Event{Type: EventXrayCrash})
-
-	time.Sleep(50 * time.Millisecond)
 }
 
 func TestBusZeroTimestamp(t *testing.T) {

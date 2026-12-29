@@ -1,0 +1,75 @@
+name: Sync and publish stable 3X-UI
+
+on:
+  schedule:
+    - cron: "23 1 * * *" # 09:23 Asia/Shanghai
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-3x-ui
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == '1219-life/3x-ui' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.sync.outputs.tag }}
+      ref: ${{ steps.sync.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check upstream stable release and synchronize source
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/sync-stable.sh
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.tag != ''
+    uses: ./.github/workflows/release.yml
+    with:
+      ref: ${{ needs.sync.outputs.ref }}
+      tag: ${{ needs.sync.outputs.tag }}
+
+  image:
+    needs: [sync, build]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      ref: ${{ needs.sync.outputs.ref }}
+      tag: ${{ needs.sync.outputs.tag }}
+
+  publish:
+    needs: [sync, build, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: x-ui-*
+          path: packages
+          merge-multiple: true
+      - name: Verify packages and publish the stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.sync.outputs.tag }}
+          RELEASE_SHA: ${{ needs.sync.outputs.ref }}
+        run: bash .github/scripts/publish-stable.sh
